@@ -1,0 +1,754 @@
+#pragma once
+// ComfortNet / ClimateTalk DIAGNOSTIC NODE for ESPHome (ESP-IDF)  - diag-v1
+//
+// Joins the bus NEXT TO the real thermostat as a Diagnostic Device (node type
+// 0x1E) - never as a thermostat - and asks the thermostat for its status on a
+// timer, so Home Assistant gets room temperature, humidity and setpoints. The
+// real thermostat keeps running the equipment; this node only asks questions.
+//
+// Adapted from thermostat/comfortnet_node.h (the thermostat node), keeping its
+// network layer, which matches what the thermostat does in our captures:
+//   * answers the coordinator's Node Discovery (after a random slot delay),
+//     the Set Address message, Get Node ID (0x7B), Node List (0x14),
+//     message 0x05 and the shared-data sector (0x7D);
+//   * ACKs every poll and every data frame ~105 ms after the frame ends;
+//   * holds its own frames until the coordinator polls it, then sends one;
+//   * rejoins if the coordinator stops polling it for 30 s.
+//
+// What it asks (routed through the coordinator by node type, the same way the
+// thermostat asks the furnace for status):
+//   FF<-addr  hdr 02 01 00  msg 02  (get status of node type 01 = thermostat)
+// The reply is decoded by comfortnet_monitor.h (stat_room_f, stat_rh, ...).
+//
+// READ-ONLY BY CONSTRUCTION. All control code of the thermostat node is gone,
+// and allowed_out() refuses anything but ACKs, the join/maintenance replies
+// and empty-payload "get" requests. No control message (0x03) can leave.
+//
+// Two switches, both OFF until turned on:
+//   enabled           OFF = completely silent (identical to the sniffer)
+//   requests_enabled  OFF = joins and answers polls, but asks nothing
+#include "../comfortnet/comfortnet_monitor.h"
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdlib>
+#include <deque>
+
+#ifndef CN_NATIVE_TEST
+#include "driver/gpio.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_rom_sys.h"
+#endif
+
+namespace ctd {
+
+using cn::BYTE_US;
+using cn::Frame;
+using cn::MAX_FRAME;
+
+static const char *const TAG = "diag";
+
+#ifndef CTD_NODE_TYPE
+#define CTD_NODE_TYPE 0x1E
+#endif
+constexpr uint8_t NODE_TYPE = CTD_NODE_TYPE;
+static_assert(NODE_TYPE == 0x1E || NODE_TYPE == 0x1D,
+              "the diagnostic node may only join as a Diagnostic Device (0x1E) or a Gateway (0x1D)");
+constexpr uint8_t COORD = 0xFF;      // coordinator address (furnace / air handler control)
+constexpr uint8_t STAT_TYPE = 0x01;  // node type we ask about
+constexpr int64_t MS = 1000;
+
+struct Config {
+  int64_t reply_delay_us = 105 * MS;      // after the last byte of the frame we answer
+  int64_t rejoin_after_us = 30000 * MS;   // no poll for this long -> give up address
+  int64_t set_address_wait_us = 5000 * MS;
+  int64_t slot_min_us = 150 * MS, slot_max_us = 1200 * MS;  // spec allows 100-2500 ms
+  int64_t first_request_us = 15000 * MS;  // after joining
+  // The furnace coordinator is slow (~0.5 s turnarounds, 3-4 s idle gaps), and a routed
+  // request needs our poll, the thermostat's poll and the relay back.
+  int64_t request_timeout_us = 20000 * MS;
+  int max_resends = 3;
+  int max_request_failures = 3;           // unanswered requests in a row before pausing
+  int max_join_failures = 8;              // discovery replies in a row that got no address
+  int64_t backoff_us = 600000 * MS;       // pause length: don't pester a bus that won't answer
+};
+
+struct Out {
+  uint16_t len = 0;
+  uint8_t d[MAX_FRAME] = {};
+  const char *why = "";
+};
+
+// Builds a frame and appends the two check bytes (0 is sent as 0xFF, as the
+// equipment does).
+inline uint16_t build(Out &o, uint8_t dst, uint8_t src, uint8_t subnet, uint8_t b3, uint8_t b4, uint8_t b5,
+                      uint8_t mt, uint8_t cls, const uint8_t *p, uint8_t n, const char *why) {
+  uint8_t *d = o.d;
+  d[0] = dst; d[1] = src; d[2] = subnet; d[3] = b3; d[4] = b4; d[5] = b5;
+  d[6] = NODE_TYPE; d[7] = mt; d[8] = cls; d[9] = n;
+  if (n) memcpy(d + 10, p, n);
+  unsigned a = 0xAA, b = 0;
+  for (size_t i = 0; i < 10u + n; ++i) { a = (a + d[i]) % 255u; b = (b + a) % 255u; }
+  const unsigned a1 = (255u - b) % 255u;
+  unsigned x = (a1 + 255u - a) % 255u, y = (255u - a1) % 255u;
+  d[10 + n] = uint8_t(x ? x : 255); d[11 + n] = uint8_t(y ? y : 255);
+  o.len = uint16_t(12 + n); o.why = why;
+  return o.len;
+}
+
+inline bool is_request(const Out &o) {
+  return o.d[8] == 0x20 && (o.d[7] == 0x01 || o.d[7] == 0x02 || o.d[7] == 0x07);
+}
+
+// Outgoing allow-list. ACKs (class A0) are always allowed. Data frames only for
+// the join/maintenance replies and the read-only "get" requests, which must go
+// to the coordinator and carry no payload. Control (0x03) is never allowed.
+inline bool allowed_out(const Out &o) {
+  const uint8_t mt = o.d[7], cls = o.d[8];
+  if (cls == 0xA0) return true;
+  if (cls != 0x20) return false;
+  switch (mt) {
+    case 0xF9: case 0xFA: case 0xFB: case 0x94: case 0x85: case 0xFD:  // join / maintenance replies
+      return true;
+    case 0x01: case 0x02: case 0x07:                                    // get-config / get-status / get-sensor
+      return o.d[0] == COORD && o.d[9] == 0;
+    default:
+      return false;
+  }
+}
+
+enum class State { UNADDRESSED, WAIT_SET_ADDRESS, ADDRESSED };
+
+struct Stats {
+  uint32_t polls = 0, poll_replies = 0, data_rx = 0, acks_sent = 0, responses_sent = 0, responses_acked = 0,
+           resends = 0, dropped_responses = 0, joins = 0, drops = 0, echoes = 0, busy_skips = 0, blocked = 0,
+           unhandled = 0, naks = 0, discoveries = 0, discovery_replies = 0, requests_sent = 0,
+           request_replies = 0, request_timeouts = 0, request_naks = 0, request_unrelayed = 0, request_pauses = 0,
+           late_tx = 0, join_pauses = 0,
+           duplicate_requests = 0;
+  cn::Latency reply;        // end of received frame -> start of our transmission
+  int64_t last_poll_us = 0;
+  int64_t last_reply_us = 0;  // last answer to one of our requests
+};
+
+class Node {
+ public:
+  Config cfg;
+  Stats st;
+  uint8_t mac[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  std::atomic<bool> enabled{false};            // OFF = completely silent on the bus
+  std::atomic<bool> requests_enabled{false};   // OFF = join and answer polls only
+  std::atomic<bool> rejoin_request{false};     // set from the main loop; handled in tick()
+  std::atomic<uint32_t> request_every_s{60};   // thermostat status poll interval
+  void (*event_fn)(char level, const char *msg) = nullptr;
+  uint32_t (*rand_fn)() = nullptr;
+
+  State state = State::UNADDRESSED;
+  uint8_t addr = 0, subnet = 0;
+  uint8_t session[8] = {};
+  uint8_t coord_id[14] = {};
+  bool have_coord = false;
+  int64_t joined_us = 0;
+  int last_filter = -1;   // node-type filter of the last discovery broadcast (-1 = none seen)
+
+  void begin(int64_t now) {
+    new_session();
+    state = State::UNADDRESSED;
+    ev('I', "diagnostic node ready (node type %02X), MAC %s", NODE_TYPE, hex(mac, 8).c_str());
+    (void)now;
+  }
+
+  // ---- called by the UART reader for every received byte (bus activity)
+  void on_byte(int64_t now) { last_rx_byte_us_ = now; if (slot_armed_) slot_traffic_ = true; }
+
+  // ---- called for every complete, checksum-valid frame. Returns true if it was our own echo.
+  bool on_frame(const Frame &f, int64_t now) {
+    if (last_tx_.len && f.len == last_tx_.len && memcmp(f.d, last_tx_.d, f.len) == 0 &&
+        now - last_tx_start_us_ < int64_t(f.len) * BYTE_US + 80 * MS) {
+      ++st.echoes; last_tx_.len = 0;
+      if (!echo_reported_) { echo_reported_ = true; ev('I', "RS-485 module echoes our own transmissions (handled)"); }
+      return true;
+    }
+    if (!enabled.load()) return false;
+    const uint8_t dst = f.d[0], src = f.d[1], sub = f.d[2], mt = f.d[7], cls = f.d[8], n = f.d[9];
+    const uint8_t *p = f.d + 10;
+    const int64_t end = f.last_us;
+    // The target's own answer to our request, on its way to the coordinator.
+    if (req_pending_ && src != COORD && dst == COORD && cls == 0x20 && mt == (req_mt_ | 0x80) &&
+        f.d[6] == req_target_)
+      req_overheard_ = true;
+    if (src != COORD) return false;  // only the coordinator talks to us
+
+    // ---------------- broadcasts on subnet 0 (discovery, set address)
+    if (dst == 0x00 && sub == 0x00) {
+      if (mt == 0x79 && cls == 0x20) on_discovery(n ? p[0] : 0, end);
+      else if (mt == 0x7A && cls == 0x20) on_set_address(p, n, end);
+      return false;
+    }
+    if (state != State::ADDRESSED || dst != addr || sub != subnet) return false;
+
+    // ---------------- poll (R2R): A0, message type 0, payload starts 00
+    if (cls == 0xA0 && mt == 0x00 && n >= 1 && p[0] == 0x00) {
+      ++st.polls; st.last_poll_us = end;
+      if (n >= 17) remember_coord(p + 3);
+      if (awaiting_ack_) {  // our last data frame was never ACKed
+        awaiting_ack_ = false;
+        if (++tries_ > cfg.max_resends) {
+          ++st.dropped_responses;
+          ev('W', "giving up on message %02X after %d tries", outbox_.front().d[7], tries_);
+          if (is_request(outbox_.front())) request_failed(end);
+          outbox_.pop_front(); tries_ = 0;
+        } else {
+          ++st.resends;
+        }
+      }
+      // Never let a frame the allow-list would refuse sit at the head of the outbox.
+      while (!outbox_.empty() && !allowed_out(outbox_.front())) {
+        ++st.blocked; tries_ = 0;
+        ev('E', "BLOCKED outgoing message %02X (not on allow-list) - dropped", outbox_.front().d[7]);
+        if (is_request(outbox_.front())) req_pending_ = false;
+        outbox_.pop_front();
+      }
+      if (!outbox_.empty()) {
+        Out o = outbox_.front();
+        awaiting_ack_ = true; awaiting_mt_ = o.d[7];
+        schedule(o, end);
+        ++st.responses_sent;
+      } else {
+        schedule_ack(0x00, 0x00, 0x00, 0x00, end, "poll ack");
+      }
+      ++st.poll_replies;
+      return false;
+    }
+
+    // ---------------- ACK from coordinator for our data frame
+    if (cls == 0xA0) {
+      if (awaiting_ack_ && mt == awaiting_mt_) {
+        awaiting_ack_ = false; tries_ = 0;
+        if (n >= 1 && p[0] != 0x06) {
+          ++st.naks; ev('W', "coordinator answered our %02X with %02X (not ACK)", mt, p[0]);
+          if (!outbox_.empty() && is_request(outbox_.front())) { ++st.request_naks; request_failed(end); }
+        } else ++st.responses_acked;
+        if (!outbox_.empty()) outbox_.pop_front();
+      }
+      return false;
+    }
+
+    // ---------------- data frame addressed to us: ACK it, then queue the reply
+    if (cls != 0x20) return false;
+    ++st.data_rx;
+    schedule_ack(f.d[3], f.d[4], f.d[5], mt, end, "data ack");
+    Out r;
+    switch (mt) {
+      case 0x7B: {  // get node ID -> node type + MAC + session
+        uint8_t q[17]; q[0] = NODE_TYPE; memcpy(q + 1, mac, 8); memcpy(q + 9, session, 8);
+        build(r, COORD, addr, subnet, f.d[3], f.d[4], f.d[5], 0xFB, 0x20, q, 17, "node id");
+        queue_reply(r);
+        break;
+      }
+      case 0x14:  // node list -> echo
+        build(r, COORD, addr, subnet, f.d[3], f.d[4], f.d[5], 0x94, 0x20, p, n, "node list echo");
+        queue_reply(r);
+        break;
+      case 0x05: {  // the thermostat always answers AC 06
+        static const uint8_t q[2] = {0xAC, 0x06};
+        build(r, COORD, addr, subnet, f.d[3], f.d[4], f.d[5], 0x85, 0x20, q, 2, "0x05 reply");
+        queue_reply(r);
+        break;
+      }
+      case 0x7D:  // shared-data sector -> echo
+        build(r, COORD, addr, subnet, f.d[3], f.d[4], f.d[5], 0xFD, 0x20, p, n, "sector echo");
+        queue_reply(r);
+        break;
+      case 0x81: case 0x82: case 0x87:  // replies to our read-only requests
+        if (req_pending_ && (mt & 0x7F) == req_mt_) {
+          req_pending_ = false; req_failures_ = 0; ++st.request_replies; st.last_reply_us = end;
+        }
+        break;
+      default: {
+        ++st.unhandled;
+        const bool first = !(seen_unhandled_[mt >> 3] & (1u << (mt & 7)));
+        seen_unhandled_[mt >> 3] |= uint8_t(1u << (mt & 7));
+        ev(first ? 'W' : 'D', "message %02X (%u bytes) from coordinator: ACKed, no reply known", mt, n);
+        break;
+      }
+    }
+    return false;
+  }
+
+  // ---- timers. Call often (every loop of the reader task).
+  void tick(int64_t now) {
+    if (rejoin_request.exchange(false)) {
+      drop(now, "rejoin requested");
+      join_failures_ = 0; join_paused_until_us_ = 0;
+    }
+    if (!enabled.load()) {
+      if (state != State::UNADDRESSED) drop(now, "bus node switched off");
+      tx_pending_ = false; slot_armed_ = false;
+      join_failures_ = 0; join_paused_until_us_ = 0;
+      return;
+    }
+    if (slot_armed_ && now >= slot_due_) {
+      slot_armed_ = false;
+      if (slot_traffic_) {
+        ev('D', "traffic during slot delay; waiting for next discovery");
+      } else {
+        uint8_t q[18]; q[0] = NODE_TYPE; q[1] = 0x00; memcpy(q + 2, mac, 8); memcpy(q + 10, session, 8);
+        Out o; build(o, COORD, 0x00, 0x00, 0, 0, 0, 0xF9, 0x20, q, 18, "discovery reply");
+        schedule(o, now - cfg.reply_delay_us);  // send now
+        state = State::WAIT_SET_ADDRESS; wait_since_ = now; ++st.discovery_replies;
+        ev('I', "answered discovery, waiting for an address");
+      }
+    }
+    if (state == State::WAIT_SET_ADDRESS && now - wait_since_ > cfg.set_address_wait_us) {
+      state = State::UNADDRESSED;
+      ev('W', "no Set Address after discovery reply");
+      join_failed(now);
+    }
+    if (state == State::ADDRESSED && now - st.last_poll_us > cfg.rejoin_after_us) {
+      drop(now, "not polled for 30 s");
+    }
+    // read-only requests, one at a time, never while a reply is waiting
+    if (state == State::ADDRESSED) {
+      if (req_pending_ && req_sent_us_ != INT64_MAX && now - req_sent_us_ > cfg.request_timeout_us) {
+        req_pending_ = false;
+        if (req_overheard_) {
+          // The thermostat answered on the bus (the monitor decoded it) but the
+          // coordinator did not pass the answer on to us. Good enough.
+          ++st.request_unrelayed; req_failures_ = 0; st.last_reply_us = now;
+          if (!unrelayed_reported_) {
+            unrelayed_reported_ = true;
+            ev('I', "thermostat answers on the bus, but the coordinator does not relay the answer to us (values still decoded)");
+          }
+        } else {
+          ++st.request_timeouts;
+          ev('W', "no answer to request %02X for node type %02X", req_mt_, req_target_);
+          request_failed(now);
+        }
+      }
+      const bool req_on = requests_enabled.load();
+      if (req_on && !req_was_on_) {  // switched on: forget an earlier pause and ask soon
+        paused_until_us_ = 0; req_failures_ = 0;
+        int64_t soon = now + 2000 * MS;
+        if (soon < joined_us + cfg.first_request_us) soon = joined_us + cfg.first_request_us;
+        if (next_req_us_ > soon) next_req_us_ = soon;
+      }
+      req_was_on_ = req_on;
+      if (req_on && !req_pending_ && outbox_.empty() && now >= next_req_us_) {
+        Out o; build(o, COORD, addr, subnet, 0x02, STAT_TYPE, 0x00, 0x02, 0x20, nullptr, 0, "ask thermostat status");
+        queue_reply(o);
+        req_pending_ = true; req_overheard_ = false; req_mt_ = 0x02; req_target_ = STAT_TYPE;
+        req_sent_us_ = INT64_MAX; ++st.requests_sent;  // timer starts when sent
+        uint32_t every = request_every_s.load();
+        if (every < 15) every = 15;
+        next_req_us_ = now + int64_t(every) * 1000 * MS;
+      }
+    }
+  }
+
+  // Next time tick()/take_tx() needs to run (for the reader's wait).
+  int64_t next_deadline() const {
+    int64_t t = INT64_MAX;
+    if (tx_pending_) t = tx_due_;
+    if (slot_armed_ && slot_due_ < t) t = slot_due_;
+    return t;
+  }
+
+  // If a transmission is due, copy it out and return true. 'bus_busy' = bytes are
+  // arriving right now; we then wait (up to 300 ms) rather than collide.
+  bool take_tx(int64_t now, bool bus_busy, Out &out) {
+    if (!tx_pending_ || now < tx_due_) return false;
+    if (bus_busy) {
+      if (now - tx_due_ > 300 * MS) {
+        tx_pending_ = false; ++st.busy_skips;
+        ev('W', "bus busy, skipped %s", tx_.why);
+      }
+      return false;
+    }
+    tx_pending_ = false;
+    if (!enabled.load()) return false;
+    if (!allowed_out(tx_)) {  // belt and braces: nothing outside the allow-list leaves
+      ++st.blocked;
+      ev('E', "BLOCKED outgoing message %02X (not on allow-list)", tx_.d[7]);
+      if (awaiting_ack_ && !outbox_.empty() && outbox_.front().len == tx_.len &&
+          memcmp(outbox_.front().d, tx_.d, tx_.len) == 0) {   // don't retry it on every poll
+        if (is_request(outbox_.front())) req_pending_ = false;
+        outbox_.pop_front(); awaiting_ack_ = false; tries_ = 0;
+      }
+      return false;
+    }
+    out = tx_;
+    return true;
+  }
+
+  // Tell the node a frame actually went out at 'start' (start of first byte).
+  void tx_started(const Out &o, int64_t start) {
+    last_tx_ = o; last_tx_start_us_ = start;
+    if (o.d[8] == 0xA0) ++st.acks_sent;
+    const int64_t lat = start - tx_ref_us_;
+    if (lat >= 0) st.reply.add(lat);
+    if (lat > cfg.reply_delay_us + 60 * MS) ++st.late_tx;
+    if (o.d[7] == 0xFA) finish_join(start);
+    if (req_pending_ && req_sent_us_ == INT64_MAX && o.d[8] == 0x20 && o.d[7] == req_mt_) req_sent_us_ = start;
+  }
+
+  // Bring the node to a clean, unjoined state (also used by the "rejoin" button).
+  void drop(int64_t now, const char *why) {
+    if (state == State::ADDRESSED) ++st.drops;
+    ev('W', state == State::ADDRESSED ? "leaving the network: %s" : "join attempt reset: %s", why);
+    state = State::UNADDRESSED; addr = 0; subnet = 0;
+    outbox_.clear(); awaiting_ack_ = false; tries_ = 0; req_pending_ = false; tx_pending_ = false;
+    slot_armed_ = false;
+    new_session();
+    (void)now;
+  }
+
+  size_t outbox_size() const { return outbox_.size(); }
+  uint8_t last_request_target() const { return req_target_; }
+  bool requests_paused(int64_t now) const { return paused_until_us_ > now; }
+  bool join_paused(int64_t now) const { return join_paused_until_us_ > now; }
+
+ private:
+  std::deque<Out> outbox_;
+  bool awaiting_ack_ = false; uint8_t awaiting_mt_ = 0; int tries_ = 0;
+  bool tx_pending_ = false; int64_t tx_due_ = 0, tx_ref_us_ = 0; Out tx_;
+  Out last_tx_; int64_t last_tx_start_us_ = 0;
+  int64_t last_rx_byte_us_ = 0;
+  bool slot_armed_ = false, slot_traffic_ = false; int64_t slot_due_ = 0;
+  int64_t wait_since_ = 0;
+  uint8_t join_addr_ = 0, join_subnet_ = 0;
+  bool req_pending_ = false, req_overheard_ = false; uint8_t req_mt_ = 0, req_target_ = 0;
+  int64_t req_sent_us_ = 0, next_req_us_ = 0, paused_until_us_ = 0;
+  int req_failures_ = 0;
+  int join_failures_ = 0; int64_t join_paused_until_us_ = 0;
+  bool echo_reported_ = false, unrelayed_reported_ = false, req_was_on_ = false;
+  uint8_t seen_unhandled_[32] = {};
+
+  // A request went unanswered (timeout, NAK or never ACKed). After a few in a
+  // row, stop asking for a while instead of repeating it at full rate.
+  void request_failed(int64_t now) {
+    req_pending_ = false;
+    if (++req_failures_ < cfg.max_request_failures) return;
+    req_failures_ = 0; ++st.request_pauses;
+    next_req_us_ = paused_until_us_ = now + cfg.backoff_us;
+    ev('W', "%d requests in a row unanswered: pausing requests for %d min", cfg.max_request_failures,
+       int(cfg.backoff_us / (60000 * MS)));
+  }
+
+  // A discovery reply got us no (usable) address. A coordinator that will not
+  // take a diagnostic device is not asked again and again: stop answering its
+  // discovery broadcasts for a while.
+  void join_failed(int64_t now) {
+    if (++join_failures_ < cfg.max_join_failures) return;
+    join_failures_ = 0; ++st.join_pauses;
+    join_paused_until_us_ = now + cfg.backoff_us;
+    ev('W', "%d discovery replies in a row got no address: not answering discovery for %d min "
+            "(\"rejoin\" retries now)", cfg.max_join_failures, int(cfg.backoff_us / (60000 * MS)));
+  }
+
+  void ev(char lvl, const char *fmt, ...) {
+    if (!event_fn) return;
+    char b[160]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+    event_fn(lvl, b);
+  }
+  static std::string hex(const uint8_t *d, size_t n) {
+    char b[64]; cn::to_hex(d, n, b, sizeof(b)); return b;
+  }
+  uint32_t rnd() { return rand_fn ? rand_fn() : 0x12345678u; }
+  void new_session() {
+    session[0] = NODE_TYPE;  // first session byte = node type (every device on the bus does this)
+    bool any = false;
+    for (int i = 1; i < 8; ++i) { session[i] = uint8_t(rnd() >> 8); any |= session[i] != 0; }
+    if (!any) session[7] = 1;
+  }
+  void schedule(const Out &o, int64_t frame_end) {
+    if (tx_pending_) ev('W', "replaced unsent %s with %s", tx_.why, o.why);
+    tx_ = o; tx_pending_ = true; tx_ref_us_ = frame_end; tx_due_ = frame_end + cfg.reply_delay_us;
+  }
+  void schedule_ack(uint8_t b3, uint8_t b4, uint8_t b5, uint8_t mt, int64_t end, const char *why) {
+    uint8_t q[17] = {0x06, 0x00, 0x00};
+    memcpy(q + 3, mac + 2, 6); memcpy(q + 9, session, 8);
+    Out o; build(o, COORD, addr, subnet, b3, b4, b5, mt, 0xA0, q, 17, why);
+    schedule(o, end);
+  }
+  void queue_reply(const Out &r) {
+    for (const Out &q : outbox_)
+      if (q.len == r.len && memcmp(q.d, r.d, r.len) == 0) { ++st.duplicate_requests; return; }
+    if (outbox_.size() >= 6) { ++st.dropped_responses; ev('W', "reply queue full, dropped %s", r.why); return; }
+    outbox_.push_back(r);
+  }
+  void remember_coord(const uint8_t *id) {
+    if (have_coord && memcmp(id, coord_id, 14) != 0)
+      ev('W', "coordinator ID changed to %s (it restarted?)", hex(id, 14).c_str());
+    memcpy(coord_id, id, 14); have_coord = true;
+  }
+  void on_discovery(uint8_t filter, int64_t end) {
+    ++st.discoveries;
+    if (filter != last_filter) {
+      last_filter = filter;
+      ev('I', "coordinator discovery broadcast, node-type filter %02X%s", filter,
+         filter == 0x00 || filter == NODE_TYPE ? "" : " (not for us)");
+    }
+    // 00 = any new node. A filter for another type (e.g. 01 while the coordinator
+    // has no thermostat) is not ours to answer, joined or not.
+    if (filter != 0x00 && filter != NODE_TYPE) return;
+    if (state == State::ADDRESSED) {
+      if (filter != NODE_TYPE) return;   // routine search for new nodes: we already have an address
+      drop(end, "coordinator is searching for our node type (it restarted or dropped us)");
+    }
+    if (join_paused_until_us_ > end) return;
+    if (state == State::WAIT_SET_ADDRESS) state = State::UNADDRESSED;
+    const int64_t span = cfg.slot_max_us - cfg.slot_min_us;
+    slot_due_ = end + cfg.slot_min_us + int64_t(rnd() % uint32_t(span / MS)) * MS;
+    slot_armed_ = true; slot_traffic_ = false;
+  }
+  void on_set_address(const uint8_t *p, uint8_t n, int64_t end) {
+    if (n < 19 || state != State::WAIT_SET_ADDRESS) return;
+    if (memcmp(p + 2, mac, 8) != 0) return;  // for someone else
+    if (memcmp(p + 10, session, 8) != 0) { ev('W', "Set Address with our MAC but an old session; ignored"); return; }
+    if (p[18] != 0x01) { ev('W', "Set Address without write-enable; ignored"); return; }
+    if (p[0] == 0x00 || p[1] == 0x00) { drop(end, "coordinator assigned address 0"); return; }
+    if (p[0] == 0x01) {
+      // Address 01 is the thermostat's on every system we have seen. Never take it.
+      drop(end, "coordinator offered the thermostat's address 01; refused");
+      join_failed(end);
+      return;
+    }
+    Out o; build(o, COORD, 0x00, 0x00, 0, 0, 0, 0xFA, 0x20, p, n, "set address ack");
+    schedule(o, end);
+    join_addr_ = p[0]; join_subnet_ = p[1];
+  }
+  void finish_join(int64_t now) {
+    addr = join_addr_; subnet = join_subnet_;
+    new_session();  // the thermostat starts a new session once addressed; do the same
+    state = State::ADDRESSED; joined_us = now; st.last_poll_us = now; ++st.joins;
+    req_failures_ = 0; paused_until_us_ = 0; join_failures_ = 0; join_paused_until_us_ = 0;
+    next_req_us_ = now + cfg.first_request_us;
+    ev('I', "JOINED as address %02X subnet %02X, session %s", addr, subnet, hex(session, 8).c_str());
+  }
+};
+
+// ====================================================================== ESP32 glue
+#ifndef CN_NATIVE_TEST
+// Bus pins: set by the comfortnet_diag: yaml block (tx_pin / rx_pin).
+#ifndef CTD_TX_GPIO
+#define CTD_TX_GPIO 17
+#endif
+#ifndef CTD_RX_GPIO
+#define CTD_RX_GPIO 16
+#endif
+constexpr int TX_GPIO = CTD_TX_GPIO;
+constexpr int RX_GPIO = CTD_RX_GPIO;
+constexpr uart_port_t PORT = cn::PORT;
+
+struct Msg { char level; char text[159]; };
+
+inline Node &node() { static Node n; return n; }
+inline QueueHandle_t &events() { static QueueHandle_t q = nullptr; return q; }
+inline bool &started() { static bool s = false; return s; }
+
+inline void push_event(char level, const char *text) {
+  Msg m; m.level = level; strncpy(m.text, text, sizeof(m.text) - 1); m.text[sizeof(m.text) - 1] = 0;
+  if (events()) xQueueSend(events(), &m, 0);
+}
+inline uint32_t esp_rand() { return esp_random(); }
+
+inline void push_monitor(const uint8_t *d, size_t n, int64_t last_us) {
+  Frame f; f.len = uint16_t(n); memcpy(f.d, d, n); f.last_us = last_us;
+  if (xQueueSend(cn::queue(), &f, 0) != pdTRUE) cn::queue_overflow() = cn::queue_overflow() + 1;
+}
+
+inline void node_task(void *) {
+  uint8_t buf[129];
+  Node &nd = node();
+  cn::Decoder &dec = cn::decoder();
+  const int64_t tick_us = int64_t(portTICK_PERIOD_MS) * 1000;
+  for (;;) {
+    int64_t now = esp_timer_get_time();
+    int64_t wait_us = 20 * MS;
+    const int64_t dl = nd.next_deadline();
+    if (dl != INT64_MAX) wait_us = dl - now;
+    if (wait_us > 20 * MS) wait_us = 20 * MS;
+    int n = 0;
+    if (wait_us >= tick_us + 1000) {
+      n = uart_read_bytes(PORT, buf, 1, pdMS_TO_TICKS((wait_us - 1000) / 1000));
+    } else if (wait_us > 0) {
+      // Closer than one RTOS tick: wait precisely, but keep checking for bytes.
+      const int64_t until = now + wait_us;
+      while (esp_timer_get_time() < until) {
+        size_t avail = 0; uart_get_buffered_data_len(PORT, &avail);
+        if (avail) { n = uart_read_bytes(PORT, buf, 1, 0); break; }
+        esp_rom_delay_us(200);
+      }
+    }
+    now = esp_timer_get_time();
+    if (n > 0) {
+      size_t more = 0; uart_get_buffered_data_len(PORT, &more);
+      if (more > sizeof(buf) - 1) more = sizeof(buf) - 1;
+      if (more) { int m = uart_read_bytes(PORT, buf + 1, more, 0); if (m > 0) n += m; }
+      for (int i = 0; i < n; ++i) {
+        const int64_t ts = now - int64_t(n - 1 - i) * BYTE_US;
+        nd.on_byte(ts);
+        dec.feed(buf[i], ts, [&](const Frame &f) {
+          if (!nd.on_frame(f, ts)) push_monitor(f.d, f.len, f.last_us);
+        });
+      }
+    } else if (dec.pending() && now - dec.last_ts() > cn::PARTIAL_RESET_US) {
+      dec.reset_partial();
+    }
+    nd.tick(now);
+    // Lets the monitor decode replies addressed to us as the node type we asked about.
+    cn::monitor().self_addr = nd.state == State::ADDRESSED ? nd.addr : 0;
+    cn::monitor().self_req_type = nd.last_request_target();
+    Out o;
+    size_t inflight = 0; uart_get_buffered_data_len(PORT, &inflight);
+    const bool busy = inflight > 0 || (dec.pending() > 0 && now - dec.last_ts() < 20 * MS);
+    if (nd.take_tx(now, busy, o)) {
+      const int64_t start = esp_timer_get_time();
+      uart_write_bytes(PORT, o.d, o.len);
+      nd.tx_started(o, start);
+      push_monitor(o.d, o.len, start + int64_t(o.len) * BYTE_US);
+    }
+  }
+}
+
+inline void set_mac_from_string(const std::string &s) {
+  Node &nd = node();
+  if (s == "auto" || s.empty()) {
+    uint8_t m[6] = {};
+    esp_read_mac(m, ESP_MAC_WIFI_STA);
+    nd.mac[0] = 0; nd.mac[1] = 0; memcpy(nd.mac + 2, m, 6);
+    return;
+  }
+  int k = 0;
+  for (size_t i = 0; i + 1 < s.size() && k < 8;) {
+    if (!isxdigit((unsigned char)s[i])) { ++i; continue; }
+    nd.mac[k++] = uint8_t(strtoul(s.substr(i, 2).c_str(), nullptr, 16));
+    i += 2;
+  }
+}
+
+// Call from on_boot (early, so the TX line is parked at idle as soon as possible).
+// mac: "auto" (00 00 + this ESP32's MAC) or 16 hex digits. Do NOT also call cn::start().
+inline void start(const std::string &mac) {
+  if (started()) return;
+  if (cn::started()) {
+    ESP_LOGE(TAG, "cn::start() already owns the UART; use either the sniffer or the diagnostic node, not both");
+    return;
+  }
+  set_mac_from_string(mac);
+  // Idle level (high) on the transceiver's DI before the UART takes the pin over,
+  // so an auto-direction RS-485 module never sees a low and keys its driver.
+  gpio_set_level((gpio_num_t)TX_GPIO, 1);
+  gpio_set_direction((gpio_num_t)TX_GPIO, GPIO_MODE_OUTPUT);
+  uart_config_t c;
+  memset(&c, 0, sizeof(c));
+  c.baud_rate = 9600;
+  c.data_bits = UART_DATA_8_BITS;
+  c.parity = UART_PARITY_DISABLE;
+  c.stop_bits = UART_STOP_BITS_1;
+  c.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+  c.source_clk = UART_SCLK_DEFAULT;
+  esp_err_t e1 = uart_param_config(PORT, &c);
+  esp_err_t e2 = uart_set_pin(PORT, TX_GPIO, RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+  esp_err_t e3 = uart_driver_install(PORT, 4096, 1024, 0, nullptr, 0);
+  uart_set_rx_full_threshold(PORT, 1);
+  uart_set_rx_timeout(PORT, 2);
+  cn::queue() = xQueueCreate(48, sizeof(Frame));
+  events() = xQueueCreate(24, sizeof(Msg));
+  if (e1 != ESP_OK || e2 != ESP_OK || e3 != ESP_OK || !cn::queue() || !events()) {
+    ESP_LOGE(TAG, "UART start failed (param=%d pin=%d install=%d)", e1, e2, e3);
+    return;
+  }
+  Node &nd = node();
+  nd.event_fn = push_event;
+  nd.rand_fn = esp_rand;
+  nd.begin(esp_timer_get_time());
+  xTaskCreatePinnedToCore(node_task, "cn_diag", 6144, nullptr, 12, nullptr, 1);
+  started() = true;
+  cn::started() = true;  // lets cn::service() drain the shared monitor queue
+  ESP_LOGI(TAG, "ComfortNet diagnostic node (type %02X) on UART2 TX=GPIO%d RX=GPIO%d. Silent until switched on; "
+                "read-only requests only.", NODE_TYPE, TX_GPIO, RX_GPIO);
+}
+
+// Call from an interval (20 ms). Logs node events and runs the frame monitor.
+inline void service(const std::string &wall, bool log_all) {
+  if (!started()) return;
+  Msg m;
+  int budget = 12;
+  while (budget-- > 0 && xQueueReceive(events(), &m, 0) == pdTRUE) {
+    if (m.level == 'E') ESP_LOGE(TAG, "[%s] %s", wall.c_str(), m.text);
+    else if (m.level == 'W') ESP_LOGW(TAG, "[%s] %s", wall.c_str(), m.text);
+    else if (m.level == 'I') ESP_LOGI(TAG, "[%s] %s", wall.c_str(), m.text);
+    else ESP_LOGD(TAG, "[%s] %s", wall.c_str(), m.text);
+  }
+  cn::service(wall, log_all);
+}
+
+inline bool joined() { return node().state == State::ADDRESSED; }
+
+// "off" / "waiting for discovery" / "joined as 03" ...
+inline std::string status() {
+  const Node &n = node();
+  char b[64];
+  if (!started()) return "not started";
+  if (!n.enabled.load()) return "off (listening only)";
+  if (n.state == State::ADDRESSED) {
+    const bool paused = n.requests_enabled.load() && n.requests_paused(esp_timer_get_time());
+    snprintf(b, sizeof(b), "joined as %02X%s", n.addr, paused ? " (requests paused)" : "");
+    return b;
+  }
+  if (n.state == State::WAIT_SET_ADDRESS) return "waiting for address";
+  if (n.join_paused(esp_timer_get_time())) return "join paused (coordinator gave no address)";
+  if (n.last_filter < 0) return "waiting for discovery";
+  if (n.last_filter != 0x00 && n.last_filter != NODE_TYPE) {
+    snprintf(b, sizeof(b), "waiting (discovery filter %02X is not for us)", n.last_filter);
+    return b;
+  }
+  return "answering discovery";
+}
+
+inline void summary() {
+  const Stats &s = node().st;
+  ESP_LOGI(TAG,
+           "NODE %s polls=%lu replies=%lu acks=%lu data_rx=%lu sent=%lu acked=%lu resends=%lu dropped=%lu "
+           "joins=%lu join_pauses=%lu drops=%lu echoes=%lu busy=%lu blocked=%lu late=%lu unhandled=%lu naks=%lu | requests "
+           "answered=%lu/%lu timeouts=%lu refused=%lu unrelayed=%lu pauses=%lu | reply min=%lu avg=%lu max=%lu ms",
+           status().c_str(), (unsigned long)s.polls, (unsigned long)s.poll_replies, (unsigned long)s.acks_sent,
+           (unsigned long)s.data_rx, (unsigned long)s.responses_sent, (unsigned long)s.responses_acked,
+           (unsigned long)s.resends, (unsigned long)s.dropped_responses, (unsigned long)s.joins, (unsigned long)s.join_pauses,
+           (unsigned long)s.drops, (unsigned long)s.echoes, (unsigned long)s.busy_skips, (unsigned long)s.blocked,
+           (unsigned long)s.late_tx, (unsigned long)s.unhandled, (unsigned long)s.naks,
+           (unsigned long)s.request_replies, (unsigned long)s.requests_sent, (unsigned long)s.request_timeouts,
+           (unsigned long)s.request_naks, (unsigned long)s.request_unrelayed, (unsigned long)s.request_pauses,
+           (unsigned long)(s.reply.n ? s.reply.min_us / 1000 : 0), (unsigned long)(s.reply.avg_us() / 1000),
+           (unsigned long)(s.reply.max_us / 1000));
+}
+
+// ---- API for the YAML (called from the main loop)
+inline void set_enabled(bool on) { node().enabled.store(on); }
+inline void set_requests_enabled(bool on) { node().requests_enabled.store(on); }
+inline void set_poll_interval_s(float s) {
+  if (std::isnan(s)) return;
+  node().request_every_s.store(s < 15 ? 15u : s > 3600 ? 3600u : uint32_t(s));
+}
+inline void rejoin() { node().rejoin_request.store(true); }
+inline float address() { return joined() ? float(node().addr) : NAN; }
+inline float seconds_since_poll() {
+  const int64_t t = node().st.last_poll_us;
+  return (joined() && t) ? (esp_timer_get_time() - t) / 1e6f : NAN;
+}
+// Seconds since the thermostat last answered one of our status requests.
+inline float seconds_since_reply() {
+  const int64_t t = node().st.last_reply_us;
+  return t ? (esp_timer_get_time() - t) / 1e6f : NAN;
+}
+inline float reply_time_ms() { return node().st.reply.n ? node().st.reply.avg_us() / 1000.0f : NAN; }
+inline float requests_answered() { return float(node().st.request_replies + node().st.request_unrelayed); }
+inline float requests_failed() { return float(node().st.request_timeouts + node().st.request_naks); }
+inline float polls_answered() { return float(node().st.poll_replies); }
+inline std::string mac_string() { char b[32]; cn::to_hex(node().mac, 8, b, sizeof(b)); return b; }
+#endif
+
+}  // namespace ctd

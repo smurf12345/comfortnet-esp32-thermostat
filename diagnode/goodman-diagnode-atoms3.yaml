@@ -1,0 +1,583 @@
+# Goodman/Amana ComfortNet - Monitor + DIAGNOSTIC BUS NODE, M5Stack AtomS3
+#
+# Everything the receive-only sniffer does (same sensors, same names), plus an
+# optional bus node that joins the network NEXT TO your real thermostat as a
+# "Diagnostic Device" (ClimateTalk node type 0x1E) and asks the thermostat for
+# its status on a timer. That is what fills the "(via stat)" sensors: room
+# temperature, room humidity, heat and cool setpoints.
+#
+# UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on,
+# and only harmless frames:
+#   * "Bus node: join network" OFF (the default)  -> completely silent; it
+#     behaves exactly like the sniffer.
+#   * ON -> answers the furnace's discovery, takes the address it is given
+#     (never the thermostat's), ACKs the polls it then receives.
+#   * "Bus node: poll thermostat status" ON -> additionally sends one empty
+#     "get status" request per interval.
+# It cannot send control messages: there is no code for them, and an allow-list
+# in comfortnet_diag.h refuses everything but ACKs, join replies and empty
+# "get" requests. Your thermostat keeps running the equipment.
+#
+# READ docs/DIAGNODE.md BEFORE TURNING THE SWITCHES ON - it has the staged
+# bring-up, what to look for in the log, and how to back out.
+#
+# Wiring (AtomS3 + M5Stack Atomic RS-485 base), unchanged from the sniffer:
+#   Base A / B -> thermostat terminals 1 / 2, in parallel with the thermostat.
+#   AtomS3 on USB power only - nothing to R or C.
+#   RX = GPIO5 (transceiver RO -> ESP32), TX = GPIO6 (ESP32 -> transceiver DI).
+#
+# Same device name as the sniffer on purpose: flashing this over the air onto
+# the AtomS3 that runs sniffer/goodman-sniffer-atoms3.yaml upgrades it in place
+# and Home Assistant keeps all existing entities. Flashing the sniffer yaml
+# again takes you back. For a second device, change the two names below.
+
+substitutions:
+  device_name: goodman-sniffer
+  friendly_name: Goodman ComfortNet Monitor
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: ClimateTalk monitor + read-only diagnostic bus node (AtomS3 + RS-485 base)
+  on_boot:
+    - priority: 600
+      then:
+        # Parks TX at idle (high) and starts the bus task. The node stays
+        # silent until "Bus node: join network" is switched on.
+        # "auto" = bus MAC 00:00 + this ESP32's Wi-Fi MAC.
+        - lambda: ctd::start("auto");
+
+external_components:
+  - source: github://smurf12345/comfortnet-esp32-thermostat@main
+    components: [comfortnet, comfortnet_diag]
+    refresh: 1d
+
+# Pulls comfortnet_diag.h and comfortnet_monitor.h into the build and sets the
+# bus pins. Do NOT add "comfortnet:" + cn::start() as well - the node owns the UART.
+comfortnet_diag:
+  tx_pin: GPIO6
+  rx_pin: GPIO5
+
+esp32:
+  board: m5stack-atoms3
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  tx_buffer_size: 2048     # longest frame (185 bytes) is ~560 characters as hex
+  logs:
+    cn: DEBUG              # events, unanswered polls, summaries, decoded commands/status
+    cn.frame: DEBUG        # one line per frame; set to INFO to hide raw frames
+    diag: DEBUG            # the bus node: discovery, join, requests, warnings
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret hvac_monitor_api_key
+
+ota:
+  - platform: esphome
+    password: !secret hvac_monitor_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+# Wall-clock time, so every event line carries the real time of day.
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# NOTE: no "uart:" block. The node owns the UART directly so it can timestamp
+# each byte and answer on time. Do not add a uart: block on GPIO5/GPIO6.
+
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          ctd::set_enabled(id(node_join).state);
+          ctd::set_requests_enabled(id(node_poll).state);
+          ctd::set_poll_interval_s(id(poll_interval).state);
+          auto t = id(ha_time).now();
+          ctd::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"),
+                       id(log_all_frames).state);
+
+switch:
+  # OFF = silent, exactly like the sniffer. ON = join the bus as a Diagnostic
+  # Device and answer the coordinator's polls. Switching it OFF again makes the
+  # node stop answering at once; the furnace then drops it from its poll list.
+  - platform: template
+    id: node_join
+    name: "Bus node: join network"
+    icon: mdi:lan-connect
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # ON = ask the thermostat for its status every "poll interval" seconds
+  # (needs the join switch ON). After 3 unanswered requests in a row the node
+  # stops asking for 10 minutes; OFF then ON clears that pause.
+  - platform: template
+    id: node_poll
+    name: "Bus node: poll thermostat status"
+    icon: mdi:thermometer-check
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  # ON: log every frame (polls and ACKs too). OFF: log only data frames;
+  # all timing statistics are still measured either way.
+  - platform: template
+    id: log_all_frames
+    name: "Log every frame"
+    icon: mdi:format-list-bulleted
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: template
+    id: poll_interval
+    name: "Bus node: poll interval"
+    icon: mdi:timer-outline
+    unit_of_measurement: s
+    mode: box
+    min_value: 15
+    max_value: 600
+    step: 5
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+
+# Type what you are about to do (e.g. "dehum setpoint 40%") and it is
+# written into the log with the time, so tests line up with the bus data.
+text:
+  - platform: template
+    id: test_note
+    name: "Test note"
+    icon: mdi:note-edit
+    mode: text
+    max_length: 100
+    optimistic: true
+    on_value:
+      - lambda: cn::monitor().mark(x);
+
+button:
+  - platform: template
+    name: "Bus node: rejoin network"
+    icon: mdi:lan-pending
+    on_press:
+      - lambda: ctd::rejoin();
+  - platform: template
+    name: "Bus node: log summary"
+    icon: mdi:clipboard-text-outline
+    on_press:
+      - lambda: ctd::summary();
+  - platform: template
+    name: "Log marker"
+    icon: mdi:map-marker
+    on_press:
+      - lambda: cn::monitor().mark("marker button");
+  - platform: template
+    name: "Log summary now"
+    icon: mdi:clipboard-text
+    on_press:
+      - lambda: cn::monitor().summary(esp_timer_get_time());
+  - platform: restart
+    name: "Restart sniffer"
+
+sensor:
+  # Our own bus node (all "unknown" while the join switch is OFF).
+  - platform: template
+    name: "Bus node address"
+    icon: mdi:numeric
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: return ctd::address();
+  - platform: template
+    name: "Bus node last polled"
+    unit_of_measurement: s
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return ctd::seconds_since_poll();
+  - platform: template
+    name: "Bus node polls answered"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return ctd::polls_answered();
+  - platform: template
+    name: "Bus node reply time (avg)"
+    unit_of_measurement: ms
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: return ctd::reply_time_ms();
+  - platform: template
+    name: "Thermostat status requests answered"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return ctd::requests_answered();
+  - platform: template
+    name: "Thermostat status requests failed"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return ctd::requests_failed();
+  # Seconds since the thermostat last answered one of our status requests.
+  - platform: template
+    name: "Thermostat status age"
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: return ctd::seconds_since_reply();
+
+  # Thermostat (address 01): how fast it answers the coordinator's polls.
+  - platform: template
+    name: "Thermostat reply time (avg)"
+    unit_of_measurement: ms
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: return cn::node_value(0x01, 2);
+  - platform: template
+    name: "Thermostat polls unanswered"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 5s
+    lambda: return cn::node_value(0x01, 3);
+  - platform: template
+    name: "Thermostat last heard"
+    unit_of_measurement: s
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return cn::node_value(0x01, 5);
+  # Addr 02: on our bus this is registered with the coordinator but never
+  # answers (non-communicating outdoor AC); on a heat-pump system it answers.
+  - platform: template
+    name: "Outdoor unit polls unanswered"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 5s
+    lambda: return cn::node_value(0x02, 3);
+
+  # Decoded system values.
+  - platform: template
+    name: "Outdoor temperature"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().outdoor_f;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor airflow"
+    unit_of_measurement: CFM
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_cfm;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Blower actual"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_fan_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Thermostat heat/cool demand"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return cn::monitor().stat_demand_pct;
+  - platform: template
+    name: "Indoor heat demand"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_heat_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor heat actual"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_heat_actual;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor cool actual"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_cool_actual;
+      if (std::isnan(v)) return {};
+      return v;
+
+  # Humidify/dehumidify: what the thermostat asks for and what the unit reports.
+  - platform: template
+    name: "Thermostat dehumidify demand"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return cn::monitor().stat_dehum_pct;
+  - platform: template
+    name: "Indoor humidify demand"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_humid_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor dehumidify demand"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_dehum_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor dehumidify actual"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_dehum_actual;
+      if (std::isnan(v)) return {};
+      return v;
+
+  # Heat pump (node type 0x05). Uncomment on a system with a communicating
+  # heat pump; the decode runs either way, these just expose the values.
+  # - platform: template
+  #   name: "Heat pump heat actual"
+  #   unit_of_measurement: "%"
+  #   accuracy_decimals: 1
+  #   update_interval: 15s
+  #   lambda: |-
+  #     float v = cn::monitor().hp_heat_actual;
+  #     if (std::isnan(v)) return {};
+  #     return v;
+  # - platform: template
+  #   name: "Heat pump cool actual"
+  #   unit_of_measurement: "%"
+  #   accuracy_decimals: 1
+  #   update_interval: 15s
+  #   lambda: |-
+  #     float v = cn::monitor().hp_cool_actual;
+  #     if (std::isnan(v)) return {};
+  #     return v;
+  # - platform: template
+  #   name: "Heat pump dehumidify demand"
+  #   unit_of_measurement: "%"
+  #   accuracy_decimals: 1
+  #   update_interval: 15s
+  #   lambda: |-
+  #     float v = cn::monitor().hp_dehum_pct;
+  #     if (std::isnan(v)) return {};
+  #     return v;
+
+  # Equipment facts (Tier 2): config appears when the furnace registers after a
+  # power cycle; motor data appears if the thermostat's diagnostic menu asks.
+  - platform: template
+    name: "Heat stages"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_heat_stages;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Cool stages"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_cool_stages;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Furnace BTU output"
+    unit_of_measurement: BTU
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_btu;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Blower max airflow"
+    unit_of_measurement: CFM
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_max_cfm;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Blower motor speed"
+    unit_of_measurement: RPM
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().motor_rpm;
+      if (std::isnan(v)) return {};
+      return v;
+
+  # Via-thermostat values: filled by this node's status requests
+  # ("Bus node: poll thermostat status" ON).
+  - platform: template
+    name: "Room temperature (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_room_f;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Room humidity (via stat)"
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_rh;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Heat setpoint (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_heat_sp;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Cool setpoint (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_cool_sp;
+      if (std::isnan(v)) return {};
+      return v;
+
+  # Bus health.
+  - platform: template
+    name: "Bus silence"
+    unit_of_measurement: s
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return cn::bus_silence_s();
+  - platform: template
+    name: "Bus frames"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return float(cn::decoder().good);
+  - platform: template
+    name: "Bus bad frames"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return float(cn::decoder().bad);
+  - platform: template
+    name: "Frames lost (queue)"
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: return float(cn::queue_overflow());
+  - platform: uptime
+    name: "Sniffer uptime"
+  - platform: wifi_signal
+    name: "Sniffer Wi-Fi signal"
+    update_interval: 60s
+
+binary_sensor:
+  - platform: template
+    name: "Bus node joined"
+    device_class: connectivity
+    lambda: return ctd::joined();
+  - platform: template
+    name: "Defrost active"
+    device_class: running
+    lambda: return cn::monitor().defrost_active();
+  - platform: template
+    name: "Emergency heat active"
+    device_class: heat
+    lambda: return cn::monitor().emergency_heat;
+  - platform: template
+    name: "Equipment fault active"
+    device_class: problem
+    lambda: |-
+      auto &m = cn::monitor();
+      return m.indoor_fault_crit || m.indoor_fault_minor || m.hp_fault_crit || m.hp_fault_minor;
+  - platform: template
+    name: "Thermostat answering polls"
+    lambda: |-
+      // Poll bursts for addr 01 are up to ~9 s apart; 12 s avoids ON/OFF flapping.
+      return cn::node_value(0x01, 6) > 0 && cn::node_value(0x01, 5) < 12.0f;
+
+text_sensor:
+  # "off (listening only)" / "answering discovery" / "joined as 03" ...
+  - platform: template
+    name: "Bus node status"
+    icon: mdi:lan
+    update_interval: 5s
+    lambda: return ctd::status();
+  - platform: template
+    name: "Last thermostat command"
+    update_interval: 5s
+    lambda: return cn::monitor().last_command;
+  - platform: template
+    name: "Thermostat call"
+    update_interval: 5s
+    lambda: return cn::monitor().stat_mode;
+  - platform: template
+    name: "Blower fan mode"
+    update_interval: 15s
+    lambda: return cn::monitor().indoor_fan_mode;
+  - platform: template
+    name: "Indoor unit type"
+    update_interval: 60s
+    lambda: return cn::monitor().indoor_type;
+  # Appears when the thermostat's dealer menu queries identification (0x8E).
+  - platform: template
+    name: "Indoor unit identification"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().indoor_ident;
+      if (s.empty()) return {};
+      return s;
+  # Appears when something reads the stored fault history (0x86).
+  - platform: template
+    name: "Fault history"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().fault_history;
+      if (s.empty()) return {};
+      return s;

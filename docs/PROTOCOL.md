@@ -57,6 +57,25 @@ After joining, the CTK02:
 
 Requests to the heat pump go thermostat → `FF` → `02` and come back the same way: the air handler relays them.
 
+### A second node next to the thermostat (diagnostic device)
+
+Seen on an Amana gas furnace bus (furnace control = coordinator, status node type `02`; its
+network-layer frames carry node type `A5`, "network coordinator"):
+
+- Once the thermostat has joined, the coordinator keeps broadcasting discovery about every 13 s with
+  **filter `00`** (any node type): `00:FF:00:00:00:00:A5:79:20:01:00:3B:D9`, followed by ~3.8 s of
+  silence for the replies. At a cold start, before it has a thermostat, the filter is `01`.
+- Its poll cycle is: poll `01`, poll `01`, one probe poll to `02` or a rotating unused address
+  (`03`, `04`, `0A`–`0F`, …), then ~3.2 s idle.
+- Requests are routed by node type: send method `02`, parameter 1 = target node type. The thermostat
+  asks the furnace for status with `FF:01:02:02:02:00:01:02:20:00:03:28`.
+
+`components/comfortnet_diag` uses this to join as node type `1E` (Diagnostic Device; `1D` is Gateway)
+and ask the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`. The thermostat's status
+reply (`82`, node type `01`) carries the room temperature in bytes 7–8 after the 2-byte reply header
+(same 16-bit format as the outdoor sensor), heat and cool setpoints in bytes 9 and 10, and room
+humidity in byte 28. See [DIAGNODE.md](DIAGNODE.md) for the status of this on real equipment.
+
 ## Control commands (message type `03`)
 
 Payload: `<command> 00 <refresh> <demand> [extra]`

@@ -1,0 +1,165 @@
+# Diagnostic bus node: reading the thermostat without replacing it
+
+`diagnode/goodman-diagnode-atoms3.yaml` is the sniffer plus an optional **bus node**. The node joins the
+ComfortNet network *next to* your real thermostat as a **Diagnostic Device** (ClimateTalk node type `1E`)
+and asks the thermostat for its status on a timer. That gives Home Assistant what a receive-only
+sniffer can never see on a thermostat + furnace bus, because nobody else asks for it:
+
+- room temperature and humidity as the thermostat measures them,
+- heat and cool setpoints.
+
+Your thermostat keeps running the equipment. The node only asks questions.
+
+> **Status: experimental.** The network layer is the one the thermostat firmware in this repo uses, and
+> it matches the join and poll traffic captured from a live Amana gas furnace byte for byte. What has
+> **not** been seen yet on real equipment is how a furnace control treats a node of type `1E`. The
+> staged bring-up below finds that out one step at a time, and every step can be undone with a switch.
+
+## What it can and cannot send
+
+Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on the bus:
+
+| Frame | When |
+|---|---|
+| Discovery reply (`F9`), Set Address acknowledgement (`FA`) | joining, only after the coordinator's own discovery broadcast |
+| ACK (class `A0`) | ~105 ms after a poll or a data frame addressed to it |
+| Node ID (`FB`), node list echo (`94`), `85`, shared-data echo (`FD`) | only as answers to the coordinator's questions |
+| Get status (`02`), empty payload, to the coordinator, routed to node type `01` | once per poll interval, only with the poll switch ON |
+
+Nothing else. There is no control code in `components/comfortnet_diag/comfortnet_diag.h`, and its
+`allowed_out()` allow-list is checked again immediately before every transmission: a frame that is not
+an ACK, one of the replies above, or an empty "get" request addressed to the coordinator is dropped and
+logged as `BLOCKED`. Message type `03` (control: heat, cool, fan, dehumidify) can never leave.
+
+More built-in manners:
+
+- **Silent by default.** Both switches are OFF after the first flash. With "join network" OFF the
+  firmware is the sniffer.
+- **Never the thermostat's address.** If the coordinator offers address `01`, the node refuses it.
+- **Never a thermostat.** The node type is fixed at compile time to `1E` (or `1D`, gateway); anything
+  else fails to build. It only answers a discovery meant for any node (filter `00`) or for its own type,
+  so it stays out of the way while the furnace is looking for its thermostat after a power cycle.
+- **Gives up politely.** 8 discovery replies in a row without an address: stops answering discovery
+  for 10 minutes. 3 status requests in a row without an answer: stops asking for 10 minutes.
+- **Listens before talking.** If bytes are arriving when a reply is due it waits, and skips the reply
+  rather than collide.
+
+## Flashing
+
+The yaml uses the same device name as `sniffer/goodman-sniffer-atoms3.yaml`, so installing it over the
+air on the same AtomS3 is an in-place upgrade: wiring, secrets and all existing Home Assistant entities
+stay. Installing the sniffer yaml again takes you back to a firmware that cannot transmit at all.
+
+After flashing, the log shows once:
+
+```
+[diag] ComfortNet diagnostic node (type 1E) on UART2 TX=GPIO6 RX=GPIO5. Silent until switched on; read-only requests only.
+```
+
+## Staged bring-up
+
+Pick a mild day, with the system idle or in a normal run, and stay near the thermostat. Keep the
+ESPHome log open for each stage.
+
+### Stage 0: flash and compare (both switches OFF)
+
+Leave it for 10 minutes. Everything should look exactly like the sniffer: **Bus bad frames** not
+climbing, **Thermostat answering polls** ON, **Bus node status** = `off (listening only)`.
+
+### Stage 1: join (turn on "Bus node: join network")
+
+Within about 15 seconds (the furnace broadcasts discovery every ~13 s) expect:
+
+```
+[diag] coordinator discovery broadcast, node-type filter 00
+[diag] answered discovery, waiting for an address
+[diag] JOINED as address 03 subnet 02, session 1E:..
+```
+
+Then leave it for 15 minutes and check:
+
+| Check | Good |
+|---|---|
+| **Bus node joined** | ON, **Bus node address** stable (e.g. 3) |
+| **Bus node last polled** | resets every few seconds, never near 30 |
+| **Thermostat answering polls** | stays ON |
+| **Thermostat polls unanswered**, **Bus bad frames** | not climbing faster than before |
+| Thermostat display | no communication error, no "searching" screen |
+| Heating / cooling | a call started at the thermostat still starts and stops normally |
+
+Press **Bus node: log summary** for the counters (`polls`, `acks`, `late`, `busy`, `unhandled`).
+`late` and `busy` should stay at or near 0.
+
+What else can happen here:
+
+- `no Set Address after discovery reply`, eight times, then `not answering discovery for 10 min`:
+  this furnace does not hand out an address to a diagnostic device. Nothing was changed on the bus.
+  Turn the switch OFF and open an issue with the log; node type `1D` (`node_type: 0x1D` under
+  `comfortnet_diag:`) is the next thing to try.
+- `join attempt reset: coordinator offered the thermostat's address 01; refused`: same, turn it OFF
+  and report it.
+- `message XX (.. bytes) from coordinator: ACKed, no reply known`: the furnace asked the node something
+  this firmware has no answer for. It was acknowledged; note the message type and send the log.
+- The thermostat shows an error or drops off: **turn the switch OFF** (see "Backing out").
+
+### Stage 2: ask (turn on "Bus node: poll thermostat status")
+
+The first request goes out within a few seconds (not sooner than 15 s after joining). In the log:
+
+```
+[cn.frame] ... <<< FF:03:02:02:01:00:1E:02:20:00:64:A8     our request (shown here for address 03)
+[cn] THERMOSTAT STATUS: room 70.5F rh 41% setpoints heat 68 cool 75 ...
+```
+
+and the **(via stat)** sensors fill in. **Thermostat status requests answered** counts up,
+**Thermostat status age** stays below the poll interval.
+
+Three outcomes are possible, and the node tells them apart:
+
+1. **Answered and relayed to us**: `answered` counts up. Done.
+2. **Answered on the bus, not relayed**: the thermostat's `82` goes to the coordinator and stops there.
+   The monitor decodes it anyway, so the sensors still work; the log says so once
+   (`... the coordinator does not relay the answer to us (values still decoded)`).
+3. **Not answered** (`no answer to request 02 for node type 01`, or `coordinator answered our 02 with
+   15`): after three in a row the node pauses requests for 10 minutes and the status shows
+   `joined as 03 (requests paused)`. Turn the poll switch OFF and send the log with
+   "Log every frame" ON; the frames around the request show what the furnace did with it.
+
+Once it works, set **Bus node: poll interval** to taste (15 to 600 s, default 60).
+
+## Backing out
+
+In order of preference:
+
+1. **"Bus node: join network" OFF.** The node stops transmitting immediately. To the furnace that
+   looks like a device that was unplugged: its polls to that address go unanswered, which it
+   already lives with for every unused address it probes.
+2. **Unplug the AtomS3** (or pull the RS-485 base's A/B wires). Same effect.
+3. If the thermostat still shows a communication problem afterwards: **power-cycle the furnace**
+   (service switch off, 30 s, on). It rebuilds its node list from scratch and finds only the
+   thermostat.
+4. To make it impossible again, flash `sniffer/goodman-sniffer-atoms3.yaml`.
+
+The switch states are remembered across restarts of the ESP32 (ESPHome stores them about a minute
+after a change), so a node that was joined rejoins after a reboot or an OTA update, and a node that
+was switched OFF stays OFF.
+
+## Entities added on top of the sniffer
+
+| Entity | Meaning |
+|---|---|
+| switch **Bus node: join network** | OFF = silent. ON = join and answer polls |
+| switch **Bus node: poll thermostat status** | ON = send the status request every interval |
+| number **Bus node: poll interval** | seconds between status requests (15 to 600) |
+| button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
+| button **Bus node: log summary** | one log line with all node counters |
+| text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |
+| binary sensor **Bus node joined** | has an address and is being polled |
+| sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |
+| sensors **Thermostat status requests answered / failed**, **Thermostat status age** | health of the polling |
+
+## Testing without a furnace
+
+`tests/diag_test.cpp` plays the coordinator against the node logic on a PC, using frames captured from
+the live bus: join, refusal of address `01`, poll timing, the status request, timeouts and pauses, and
+the allow-list. Run it with `sh tests/run_tests.sh` (needs `g++`).

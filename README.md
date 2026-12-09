@@ -35,10 +35,12 @@ It speaks the same protocol as the original thermostat. Two-stage heat and cool,
 |---|---|
 | [`thermostat/`](thermostat/) | The thermostat firmware: ESPHome YAML for the M5Stack Dial, plus the C++ network, control and decode code |
 | [`sniffer/`](sniffer/) | Receive-only bus monitor for an ESP32 DevKit. It can never transmit, so it's safe to leave on a live bus next to any thermostat |
+| [`diagnode/`](diagnode/) | **Experimental:** the sniffer plus a read-only *diagnostic bus node* (node type `1E`) that joins next to the real thermostat and asks it for room temperature, humidity and setpoints. Silent until switched on; see [docs/DIAGNODE.md](docs/DIAGNODE.md) |
+| [`components/`](components/) | ESPHome external components used by the sniffer and the diagnostic node (`comfortnet`: frame monitor and decoders, `comfortnet_diag`: the bus node) |
 | [`tools/fake_air_handler.py`](tools/fake_air_handler.py) | Plays the air handler (bus coordinator) over a USB RS-485 adapter, so you can test the thermostat on your desk |
 | [`tests/`](tests/) | Host-side C++ unit tests for the firmware logic (`sh tests/run_tests.sh`) |
 | [`home-assistant/`](home-assistant/) | A ready-made Home Assistant dashboard (built-in cards only) |
-| [`docs/`](docs/) | [Protocol notes](docs/PROTOCOL.md), [hardware and wiring](docs/HARDWARE.md), [step-by-step bring-up](docs/BRINGUP.md) |
+| [`docs/`](docs/) | [Protocol notes](docs/PROTOCOL.md), [hardware and wiring](docs/HARDWARE.md), [step-by-step bring-up](docs/BRINGUP.md), [diagnostic bus node](docs/DIAGNODE.md) |
 
 ## Hardware (roughly $100)
 

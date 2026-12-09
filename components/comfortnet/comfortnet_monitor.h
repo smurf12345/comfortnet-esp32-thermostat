@@ -228,6 +228,10 @@ class Monitor {
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
   bool log_all = true;
+  // Set by the diagnostic bus node (components/comfortnet_diag) while it is
+  // joined: its own address and the node type its last request asked about.
+  // Both stay 0 in the receive-only sniffer.
+  volatile uint8_t self_addr = 0, self_req_type = 0;
 
   void on_frame(const Frame &f) {
     const uint8_t dst = f.d[0], src = f.d[1], mt = f.d[7], cls = f.d[8], plen = f.d[9];
@@ -324,21 +328,24 @@ class Monitor {
                mt_name(mt), src, dst, hx);
     }
     if ((mt == 0x03 || mt == 0x83) && plen >= 4) describe_control(src, dst, mt, p, plen);
+    // A reply addressed to our own bus node answers the node type that node asked
+    // about, whatever source type the relaying coordinator stamps on the frame.
+    const uint8_t nt = (self_addr && dst == self_addr && self_req_type) ? self_req_type : f.d[6];
     if (mt == 0x87) {
       char hx[32]; to_hex(p, plen < 8 ? plen : 8, hx, sizeof(hx));
       last_sensor_87 = std::string(wall) + " " + hx;
-      if (f.d[6] == 0x02 || f.d[6] == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
+      if (nt == 0x02 || nt == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
     }
-    if (mt == 0x82) decode_status(f.d[6], p, plen);
-    if (mt == 0x81) decode_config(f.d[6], p, plen);
-    if (mt == 0x8E) decode_ident(src, f.d[6], p, plen);
+    if (mt == 0x82) decode_status(nt, p, plen);
+    if (mt == 0x81) decode_config(nt, p, plen);
+    if (mt == 0x8E) decode_ident(src, nt, p, plen);
     if (mt == 0x86) decode_diagnostics(src, p, plen);
     if (mt == 0x1D && plen >= 4) { dma_mdi_ = p[0]; dma_start_ = p[2]; }  // remembered for the 0x1E reply
     if (mt == 0x1E) decode_motor(p, plen);
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
-    const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (f.d[6] == 0x02 || f.d[6] == 0x05)) ||
-                         (mt == 0x82 && (f.d[6] == 0x01 || f.d[6] == 0x02 || f.d[6] == 0x03 || f.d[6] == 0x05)) ||
-                         (mt == 0x81 && f.d[6] == 0x02) || mt == 0x8E || mt == 0x86 || mt == 0x1E;
+    const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (nt == 0x02 || nt == 0x05)) ||
+                         (mt == 0x82 && (nt == 0x01 || nt == 0x02 || nt == 0x03 || nt == 0x05)) ||
+                         (mt == 0x81 && nt == 0x02) || mt == 0x8E || mt == 0x86 || mt == 0x1E;
     if (!decoded) track_change(src, dst, f.d[6], mt, p, plen);
   }
 

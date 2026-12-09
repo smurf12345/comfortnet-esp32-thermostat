@@ -1,0 +1,354 @@
+// Host test for the diagnostic bus node (components/comfortnet_diag): plays the
+// coordinator against ctd::Node with frames taken from a live Amana furnace bus
+// and checks the join, poll, request and safety behaviour. No ESP32 needed.
+bool g_show_frames = false;
+#include "../components/comfortnet_diag/comfortnet_diag.h"
+
+#include <cstdlib>
+#include <vector>
+
+// Always on (assert() disappears under NDEBUG, and some checks have side effects).
+#define CHECK(c) do { if (!(c)) { printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+using ctd::Node;
+using ctd::Out;
+using ctd::State;
+using cn::Frame;
+
+static const int64_t MS = 1000;
+static const uint8_t COORD_ID[14] = {0x09, 0x10, 0x0C, 0x03, 0x3F, 0x57, 0x02, 0x96, 0xD7, 0x26, 0x2A, 0xD2, 0xC5, 0xF1};
+
+static Frame mk(uint8_t dst, uint8_t src, uint8_t sub, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t nt, uint8_t mt,
+                uint8_t cls, const std::vector<uint8_t> &p, int64_t end) {
+  Frame f;
+  uint8_t *d = f.d;
+  d[0] = dst; d[1] = src; d[2] = sub; d[3] = b3; d[4] = b4; d[5] = b5; d[6] = nt; d[7] = mt; d[8] = cls;
+  d[9] = uint8_t(p.size());
+  for (size_t i = 0; i < p.size(); ++i) d[10 + i] = p[i];
+  const size_t n = 10 + p.size();
+  unsigned a = 0xAA, b = 0;
+  for (size_t i = 0; i < n; ++i) { a = (a + d[i]) % 255u; b = (b + a) % 255u; }
+  const unsigned a1 = (255u - b) % 255u;
+  const unsigned x = (a1 + 255u - a) % 255u, y = (255u - a1) % 255u;
+  d[n] = uint8_t(x ? x : 255); d[n + 1] = uint8_t(y ? y : 255);
+  f.len = uint16_t(n + 2); f.last_us = end;
+  CHECK(cn::checksum_ok(f.d, f.len));
+  return f;
+}
+
+struct Sent { Out o; int64_t at; };
+
+struct Bus {
+  Node nd;
+  int64_t now = 1000 * MS;
+  std::vector<Sent> sent;
+  cn::Decoder dec;
+
+  Bus() {
+    static const uint8_t mac[8] = {0x00, 0x00, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
+    memcpy(nd.mac, mac, 8);
+    nd.event_fn = [](char lvl, const char *m) { printf("    [%c] %s\n", lvl, m); };
+    static uint32_t seed = 0x1234567;
+    nd.rand_fn = []() { seed = seed * 1664525u + 1013904223u; return seed; };
+    nd.begin(now);
+  }
+  // Advance time in 1 ms steps, collecting whatever the node transmits.
+  void run(int64_t ms) {
+    for (int64_t i = 0; i < ms; ++i) {
+      now += MS;
+      nd.tick(now);
+      Out o;
+      if (nd.take_tx(now, false, o)) {
+        nd.tx_started(o, now);
+        // Everything that leaves must be on the allow-list, be a frame the bus
+        // decoder accepts, carry our node type and never be a control message.
+        CHECK(ctd::allowed_out(o));
+        CHECK(cn::checksum_ok(o.d, o.len));
+        CHECK(o.d[6] == ctd::NODE_TYPE);
+        CHECK((o.d[7] & 0x7F) != 0x03);
+        int frames = 0;
+        for (uint16_t k = 0; k < o.len; ++k) dec.feed(o.d[k], now + k * 1042, [&](const Frame &) { ++frames; });
+        CHECK(frames == 1);
+        sent.push_back({o, now});
+      }
+    }
+  }
+  void rx(const Frame &f0) {
+    Frame f = f0; f.last_us = now;
+    nd.on_byte(now);
+    nd.on_frame(f, now);
+  }
+  void discovery(uint8_t filter) { rx(mk(0x00, 0xFF, 0x00, 0, 0, 0, 0xA5, 0x79, 0x20, {filter}, now)); }
+  void poll(uint8_t addr) {
+    std::vector<uint8_t> p = {0x00, 0x00, 0x00};
+    p.insert(p.end(), COORD_ID, COORD_ID + 14);
+    rx(mk(addr, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x00, 0xA0, p, now));
+  }
+  void coord_ack(uint8_t addr, uint8_t b3, uint8_t b4, uint8_t b5, uint8_t mt, uint8_t code = 0x06) {
+    std::vector<uint8_t> p = {code, 0x00, 0x00};
+    p.insert(p.end(), COORD_ID, COORD_ID + 14);
+    rx(mk(addr, 0xFF, 0x02, b3, b4, b5, 0xA5, mt, 0xA0, p, now));
+  }
+  size_t count(uint8_t mt, uint8_t cls) const {
+    size_t n = 0;
+    for (const Sent &s : sent) n += s.o.d[7] == mt && s.o.d[8] == cls;
+    return n;
+  }
+  const Out &last() const { CHECK(!sent.empty()); return sent.back().o; }
+
+  // Discovery -> F9 -> Set Address -> FA. Returns the address we ended up with.
+  uint8_t join(uint8_t offer_addr) {
+    const size_t before = sent.size();
+    discovery(0x00);
+    const int64_t t0 = now;
+    run(1300);
+    CHECK(sent.size() == before + 1);
+    const Sent &s = sent.back();
+    CHECK(s.o.d[7] == 0xF9 && s.o.d[8] == 0x20 && s.o.d[0] == 0xFF && s.o.d[1] == 0x00 && s.o.d[9] == 18);
+    CHECK(s.at - t0 >= 150 * MS && s.at - t0 <= 1201 * MS);   // inside the slot window
+    CHECK(s.o.d[10] == ctd::NODE_TYPE && memcmp(s.o.d + 12, nd.mac, 8) == 0 && s.o.d[20] == ctd::NODE_TYPE);
+    std::vector<uint8_t> p = {offer_addr, 0x02};
+    p.insert(p.end(), s.o.d + 12, s.o.d + 28);   // MAC + session, echoed by the coordinator
+    p.push_back(0x01);
+    rx(mk(0x00, 0xFF, 0x00, 0, 0, 0, 0xA5, 0x7A, 0x20, p, now));
+    run(200);
+    return nd.state == State::ADDRESSED ? nd.addr : 0;
+  }
+};
+
+static void test_allow_list() {
+  int allowed = 0;
+  for (int mt = 0; mt < 256; ++mt) {
+    Out o; ctd::build(o, 0xFF, 3, 2, 0, 0, 0, uint8_t(mt), 0x20, nullptr, 0, "t");
+    CHECK(cn::checksum_ok(o.d, o.len));
+    const bool a = ctd::allowed_out(o);
+    const bool expect = mt == 0xF9 || mt == 0xFA || mt == 0xFB || mt == 0x94 || mt == 0x85 || mt == 0xFD ||
+                        mt == 0x01 || mt == 0x02 || mt == 0x07;
+    CHECK(a == expect);
+    allowed += a;
+  }
+  CHECK(allowed == 9);
+  // The thermostat's control frames (heat, cool, fan, backup heat, dehumidify) are all refused.
+  static const uint8_t cmds[5][3] = {{0x64, 0x01, 0x64}, {0x65, 0x01, 0x65}, {0x66, 0x01, 0x66}, {0x67, 0x01, 0x67},
+                                     {0x62, 0x02, 0x05}};
+  for (const auto &c : cmds)
+    for (int dem = 0; dem <= 0xC8; dem += 0x3C) {
+      const uint8_t q[5] = {c[0], 0x00, 0x60, uint8_t(dem), uint8_t(dem)};
+      Out o; ctd::build(o, 0xFF, 3, 2, c[1], c[2], 0, 0x03, 0x20, q, c[0] == 0x66 ? 5 : 4, "ctl");
+      CHECK(!ctd::allowed_out(o));
+    }
+  // "Get" requests must be empty and go to the coordinator.
+  const uint8_t q[1] = {0x00};
+  Out o; ctd::build(o, 0xFF, 3, 2, 2, 1, 0, 0x02, 0x20, q, 1, "t"); CHECK(!ctd::allowed_out(o));
+  ctd::build(o, 0x01, 3, 2, 2, 1, 0, 0x02, 0x20, nullptr, 0, "t"); CHECK(!ctd::allowed_out(o));
+  ctd::build(o, 0xFF, 3, 2, 2, 1, 0, 0x02, 0x20, nullptr, 0, "t"); CHECK(ctd::allowed_out(o));
+  printf("allow-list ok\n");
+}
+
+static void test_captured_frames() {
+  // Straight from the live bus: discovery (filter 00), the thermostat's get-status
+  // request, and its 0x85 reply. The decoder's checksum rule must accept them.
+  static const uint8_t disc[] = {0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xA5, 0x79, 0x20, 0x01, 0x00, 0x3B, 0xD9};
+  static const uint8_t req[] = {0xFF, 0x01, 0x02, 0x02, 0x02, 0x00, 0x01, 0x02, 0x20, 0x00, 0x03, 0x28};
+  static const uint8_t r85[] = {0xFF, 0x01, 0x02, 0x02, 0x01, 0x00, 0x01, 0x85, 0x20, 0x02, 0xAC, 0x06, 0x33, 0xC0};
+  CHECK(cn::checksum_ok(disc, sizeof(disc)) && cn::checksum_ok(req, sizeof(req)) && cn::checksum_ok(r85, sizeof(r85)));
+  // Our frame maker reproduces the captured check bytes, so the simulated coordinator is faithful.
+  Frame f = mk(0xFF, 0x01, 0x02, 0x02, 0x02, 0x00, 0x01, 0x02, 0x20, {}, 0);
+  CHECK(f.len == sizeof(req) && memcmp(f.d, req, sizeof(req)) == 0);
+  printf("captured frames ok\n");
+}
+
+static void test_silent_when_off() {
+  Bus b;   // enabled defaults to OFF
+  for (int i = 0; i < 5; ++i) { b.discovery(0x00); b.run(4000); b.poll(0x03); b.run(700); }
+  CHECK(b.sent.empty() && b.nd.state == State::UNADDRESSED);
+  printf("silent when off ok\n");
+}
+
+static void test_join_and_poll() {
+  Bus b;
+  b.nd.enabled = true;
+  // A search for thermostats (filter 01) is not ours to answer.
+  b.discovery(0x01); b.run(3000);
+  CHECK(b.sent.empty());
+  // Refuse the thermostat's address.
+  CHECK(b.join(0x01) == 0);
+  CHECK(b.count(0xFA, 0x20) == 0);
+  b.run(500);
+  // Normal join.
+  const uint8_t addr = b.join(0x03);
+  CHECK(addr == 0x03 && b.nd.subnet == 0x02 && b.count(0xFA, 0x20) == 1);
+  CHECK(b.nd.session[0] == ctd::NODE_TYPE);
+
+  // Poll -> ACK 105 ms later, with the same payload shape the thermostat uses.
+  b.poll(0x03);
+  const int64_t t0 = b.now;
+  b.run(300);
+  const Sent &s = b.sent.back();
+  CHECK(s.o.d[0] == 0xFF && s.o.d[1] == 0x03 && s.o.d[2] == 0x02 && s.o.d[7] == 0x00 && s.o.d[8] == 0xA0);
+  CHECK(s.o.d[9] == 17 && s.o.d[10] == 0x06 && memcmp(s.o.d + 13, b.nd.mac + 2, 6) == 0 &&
+         memcmp(s.o.d + 19, b.nd.session, 8) == 0);
+  CHECK(s.at - t0 >= 105 * MS && s.at - t0 <= 107 * MS);
+
+  // Polls for other addresses and data for the thermostat are none of our business.
+  const size_t n0 = b.sent.size();
+  b.poll(0x01); b.run(300); b.poll(0x0A); b.run(300);
+  b.rx(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, std::vector<uint8_t>(24, 0), b.now)); b.run(300);
+  CHECK(b.sent.size() == n0);
+
+  // Get Node ID: ACK now, the answer at the next poll, then the coordinator ACKs it.
+  b.rx(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x7B, 0x20, {}, b.now)); b.run(300);
+  CHECK(b.last().d[7] == 0x7B && b.last().d[8] == 0xA0);
+  b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0xFB && b.last().d[8] == 0x20 && b.last().d[10] == ctd::NODE_TYPE &&
+         memcmp(b.last().d + 11, b.nd.mac, 8) == 0);
+  b.coord_ack(0x03, 0, 0, 0, 0xFB); b.run(300);
+  CHECK(b.nd.outbox_size() == 0);
+
+  // Node list: echoed back.
+  b.rx(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20, {0x02, 0x01, 0x1E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, b.now));
+  b.run(300); b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0x94 && b.last().d[9] == 16 && b.last().d[12] == 0x1E);
+  b.coord_ack(0x03, 0, 0, 0, 0x94); b.run(300);
+
+  // Joined: routine discovery (00) and a thermostat search (01) must not make us leave.
+  b.discovery(0x00); b.run(2000); b.discovery(0x01); b.run(2000);
+  CHECK(b.nd.state == State::ADDRESSED && b.nd.st.drops == 0);
+
+  // Requests are OFF: a minute of polls produces ACKs only.
+  const size_t data0 = b.count(0x02, 0x20);
+  for (int i = 0; i < 20; ++i) { b.poll(0x03); b.run(3000); }
+  CHECK(b.count(0x02, 0x20) == data0 && b.nd.st.requests_sent == 0);
+
+  // Switched off while joined: leaves, and stays silent when polled.
+  b.nd.enabled = false; b.run(50);
+  const size_t n1 = b.sent.size();
+  b.poll(0x03); b.run(500); b.discovery(0x00); b.run(3000);
+  CHECK(b.sent.size() == n1 && b.nd.state == State::UNADDRESSED && b.nd.st.drops == 1);
+  printf("join and poll ok\n");
+}
+
+// One status request cycle. relay: the coordinator passes the thermostat's answer on to us.
+// overheard: the thermostat's own answer (01 -> FF) is seen on the bus.
+static void request_cycle(Bus &b, bool relay, bool overheard) {
+  const uint32_t sent0 = b.nd.st.requests_sent;
+  for (int i = 0; i < 40 && b.nd.st.requests_sent == sent0; ++i) { b.poll(0x03); b.run(2000); }
+  CHECK(b.nd.st.requests_sent == sent0 + 1);
+  if (!(b.last().d[7] == 0x02 && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
+  // FF <- 03, routed by node type to the thermostat: hdr 02 01 00, message 02, no payload.
+  const Out &q = b.last();
+  static const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, 0x1E, 0x02, 0x20, 0x00};
+  CHECK(q.len == 12 && memcmp(q.d, want, 10) == 0);
+  b.run(400);
+  b.coord_ack(0x03, 0x02, 0x01, 0x00, 0x02); b.run(300);
+  CHECK(b.nd.outbox_size() == 0);
+  std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
+  st[9] = 0x84; st[10] = 0x68; st[11] = 68; st[12] = 75; st[30] = 41;   // 70.5 F, heat 68, cool 75, 41 % RH
+  if (overheard) { b.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x01, 0x00, 0x01, 0x82, 0x20, st, b.now)); b.run(600); }
+  if (relay) {
+    const size_t acks = b.count(0x82, 0xA0);
+    b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x01, 0x82, 0x20, st, b.now)); b.run(300);
+    CHECK(b.count(0x82, 0xA0) == acks + 1);   // we ACK the relayed answer
+  }
+}
+
+static void test_requests() {
+  Bus b;
+  b.nd.enabled = true; b.nd.requests_enabled = true; b.nd.request_every_s = 30;
+  CHECK(b.join(0x04) == 0x04);
+  // Nothing is asked in the first 15 s after joining.
+  for (int i = 0; i < 4; ++i) { b.poll(0x04); b.run(3000); }
+  CHECK(b.nd.st.requests_sent == 0);
+  b.nd.drop(b.now, "test: start over at address 03"); b.run(100);
+  CHECK(b.join(0x03) == 0x03);
+
+  request_cycle(b, true, false);
+  CHECK(b.nd.st.request_replies == 1 && b.nd.st.request_timeouts == 0);
+  // The next one comes ~30 s later, not sooner.
+  const int64_t t0 = b.now;
+  request_cycle(b, true, true);
+  CHECK(b.nd.st.request_replies == 2 && b.now - t0 > 24000 * MS);
+
+  // Answer visible on the bus but not relayed: counted as answered, no failure, no pause.
+  for (int i = 0; i < 4; ++i) {
+    request_cycle(b, false, true);
+    for (int k = 0; k < 8; ++k) { b.poll(0x03); b.run(3000); }
+  }
+  CHECK(b.nd.st.request_unrelayed == 4 && b.nd.st.request_timeouts == 0 && b.nd.st.request_pauses == 0);
+
+  // No answer at all: three timeouts in a row, then the node stops asking for 10 minutes.
+  for (int i = 0; i < 3; ++i) {
+    request_cycle(b, false, false);
+    for (int k = 0; k < 8; ++k) { b.poll(0x03); b.run(3000); }
+  }
+  CHECK(b.nd.st.request_timeouts == 3 && b.nd.st.request_pauses == 1 && b.nd.requests_paused(b.now));
+  const uint32_t n = b.nd.st.requests_sent;
+  for (int k = 0; k < 100; ++k) { b.poll(0x03); b.run(3000); }   // 5 minutes
+  CHECK(b.nd.st.requests_sent == n && b.nd.state == State::ADDRESSED);
+  // Switching requests off and on again clears the pause.
+  b.nd.requests_enabled = false; b.poll(0x03); b.run(3000);
+  b.nd.requests_enabled = true;
+  request_cycle(b, true, false);
+  CHECK(b.nd.st.requests_sent == n + 1 && !b.nd.requests_paused(b.now));
+
+  // A refusal (NAK) from the coordinator counts as a failure too.
+  const uint32_t naks0 = b.nd.st.request_naks;
+  for (int i = 0; i < 40 && b.nd.st.requests_sent == n + 1; ++i) { b.poll(0x03); b.run(2000); }
+  if (!(b.last().d[7] == 0x02 && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
+  b.run(400); b.coord_ack(0x03, 0x02, 0x01, 0x00, 0x02, 0x15); b.run(300);
+  CHECK(b.nd.st.request_naks == naks0 + 1 && b.nd.outbox_size() == 0);
+
+  // Not polled for 30 s: gives the address up and waits for the next discovery.
+  b.run(31000);
+  CHECK(b.nd.state == State::UNADDRESSED);
+  printf("requests ok\n");
+}
+
+static void test_join_backoff() {
+  // A coordinator that never hands out an address: 8 discovery replies, then the
+  // node stops answering discovery for 10 minutes. "Rejoin" retries at once.
+  Bus b;
+  b.nd.enabled = true;
+  for (int i = 0; i < 12; ++i) { b.discovery(0x00); b.run(13000); }
+  CHECK(b.count(0xF9, 0x20) == 8 && b.sent.size() == 8 && b.nd.st.join_pauses == 1 && b.nd.join_paused(b.now));
+  b.nd.rejoin_request = true; b.run(10);
+  CHECK(!b.nd.join_paused(b.now));
+  CHECK(b.join(0x03) == 0x03 && b.count(0xF9, 0x20) == 9);
+  // Being offered the thermostat's address over and over ends the same way.
+  Bus c;
+  c.nd.enabled = true;
+  for (int i = 0; i < 8; ++i) { CHECK(c.join(0x01) == 0); c.run(11000); }
+  CHECK(c.nd.join_paused(c.now) && c.count(0xFA, 0x20) == 0);
+  const size_t n = c.sent.size();
+  for (int i = 0; i < 5; ++i) { c.discovery(0x00); c.run(13000); }
+  CHECK(c.sent.size() == n);
+  printf("join backoff ok\n");
+}
+
+static void test_monitor_hint() {
+  // A status answer relayed to our own address is decoded as the node type we asked
+  // about (thermostat), even if the coordinator stamps its own type (furnace) on it.
+  cn::Monitor m;
+  m.self_addr = 0x03; m.self_req_type = 0x01;
+  std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
+  st[9] = 0x84; st[10] = 0x68; st[11] = 68; st[12] = 75; st[30] = 41;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
+  CHECK(m.stat_room_f == 70.5f && m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
+  CHECK(std::isnan(m.indoor_cfm) && m.indoor_type == "unknown");
+  // Without the hint (plain sniffer) the same bytes from the furnace to the thermostat are furnace status.
+  cn::Monitor s;
+  s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, st, 5000000));
+  CHECK(std::isnan(s.stat_room_f) && !std::isnan(s.indoor_cfm));
+  printf("monitor hint ok\n");
+}
+
+int main() {
+  test_allow_list();
+  test_captured_frames();
+  test_silent_when_off();
+  test_join_and_poll();
+  test_requests();
+  test_join_backoff();
+  test_monitor_hint();
+  printf("DIAG_OK\n");
+}
