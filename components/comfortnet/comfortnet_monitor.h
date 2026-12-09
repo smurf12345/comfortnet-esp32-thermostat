@@ -21,6 +21,7 @@
 //
 // NO TRANSMIT: the UART driver is installed with no TX pin, a zero-size TX
 // buffer, and nothing in this file ever calls uart_write_bytes().
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -123,9 +124,14 @@ inline const char *mt_name(uint8_t mt) {
     case 0x02: return "get-status";
     case 0x03: return "control";
     case 0x05: return "msg-0x05";
+    case 0x06: return "get-diagnostics";
     case 0x07: return "get-sensor";
+    case 0x0E: return "get-ident";
     case 0x10: return "shared-data-0x10";
     case 0x14: return "node-list";
+    case 0x1D: return "dma-read";
+    case 0x1E: return "dma-motor";
+    case 0x21: return "mfg-motor";
     case 0x79: return "discovery";
     case 0x7A: return "set-address";
     case 0x7B: return "get-node-id";
@@ -203,6 +209,21 @@ class Monitor {
   float hp_dehum_pct = NAN, hp_dehum_actual = NAN; // heat pump status d[4] / d[11]
   float stat_dehum_pct = 0;         // thermostat's last dehumidify command (0x62)
   bool defrost = false, aux_heat = false, emergency_heat = false;
+  // Tier-2 opportunistic decodes: appear when equipment registers (0x81 config),
+  // or when the thermostat's dealer/diagnostic menus query the bus (0x8E ident,
+  // 0x86 fault history, 0x1D/0x1E ECM motor data).
+  std::string indoor_ident;              // model/serial from 0x8E (type 0x02/0x03)
+  std::string stat_ident;                // same, from the thermostat (type 0x01)
+  float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
+  float indoor_btu = NAN;                // config d[4] * 1000
+  float indoor_max_cfm = NAN;            // config d[7..8] (big endian)
+  std::string fault_history;             // 0x86 reply, null-separated ASCII entries
+  float motor_rpm = NAN, motor_cfm = NAN;  // 0x1E DMA motor status reply
+  // Thermostat status (0x82 originating from node type 0x01). Nothing on a
+  // stat+furnace bus requests this today; populated if a gateway/diagnostic
+  // node (or our future bus-node firmware) polls the thermostat.
+  float stat_room_f = NAN, stat_rh = NAN;
+  float stat_heat_sp = NAN, stat_cool_sp = NAN;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
@@ -309,9 +330,15 @@ class Monitor {
       if (f.d[6] == 0x02 || f.d[6] == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
     }
     if (mt == 0x82) decode_status(f.d[6], p, plen);
+    if (mt == 0x81) decode_config(f.d[6], p, plen);
+    if (mt == 0x8E) decode_ident(src, f.d[6], p, plen);
+    if (mt == 0x86) decode_diagnostics(src, p, plen);
+    if (mt == 0x1D && plen >= 4) { dma_mdi_ = p[0]; dma_start_ = p[2]; }  // remembered for the 0x1E reply
+    if (mt == 0x1E) decode_motor(p, plen);
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
     const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (f.d[6] == 0x02 || f.d[6] == 0x05)) ||
-                         (mt == 0x82 && (f.d[6] == 0x02 || f.d[6] == 0x03 || f.d[6] == 0x05));
+                         (mt == 0x82 && (f.d[6] == 0x01 || f.d[6] == 0x02 || f.d[6] == 0x03 || f.d[6] == 0x05)) ||
+                         (mt == 0x81 && f.d[6] == 0x02) || mt == 0x8E || mt == 0x86 || mt == 0x1E;
     if (!decoded) track_change(src, dst, f.d[6], mt, p, plen);
   }
 
@@ -548,6 +575,114 @@ class Monitor {
         hp_fault_logged_ = true;
       }
       if (!d[0] && !d[1]) hp_fault_logged_ = false;
+    } else if (nt == 0x01 && n >= 11) {  // thermostat (only if something polls the stat)
+      // d[7..8] display temp, same 16-bit format as the outdoor sensor:
+      // bit 15 valid, bit 14 negative, bits 13-4 whole degrees, bits 3-0 sixteenths.
+      const uint16_t v = uint16_t((d[7] << 8) | d[8]);
+      if (v & 0x8000) {
+        float t = float((v >> 4) & 0x3FF) + (v & 0x0F) / 16.0f;
+        if (v & 0x4000) t = -t;
+        stat_room_f = t;
+      }
+      stat_heat_sp = d[9]; stat_cool_sp = d[10];
+      if (n >= 29) stat_rh = d[28];
+      snprintf(line, sizeof(line),
+               "THERMOSTAT STATUS: room %.1fF rh %.0f%% setpoints heat %.0f cool %.0f (working %u) "
+               "op=%u | faults %02X/%02X",
+               stat_room_f, stat_rh, stat_heat_sp, stat_cool_sp, d[6], d[2], d[0], d[1]);
+      if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
+    }
+  }
+
+  // 0x81 configuration replies; gas furnace layout per kdschlosser/ClimateTalk
+  // furnace MDI: d[0] fan-speeds/inducer-stages nibbles, d[1] heat/cool stage
+  // nibbles (0x0F = variable), d[2] fuel/ignition/operation bits, d[4] BTU/1000,
+  // d[6] blower size, d[7..8] blower max CFM (big endian).
+  void decode_config(uint8_t nt, const uint8_t *p, uint8_t plen) {
+    if (nt != 0x02 || plen < 4 || p[0] != 0x00) return;
+    const uint8_t *d = p + 2;
+    if (uint8_t(plen - 2) < 9) return;
+    indoor_heat_stages = d[1] >> 4; indoor_cool_stages = d[1] & 0x0F;
+    indoor_btu = d[4] * 1000.0f;
+    indoor_max_cfm = float((d[7] << 8) | d[8]);
+    static const char *const fuel[] = {"natural-gas", "propane", "oil", "fuel?"};
+    ESP_LOGI(TAG, "[%s] FURNACE CONFIG: heat stages %u, cool stages %u (0xF=variable), %.0f BTU, "
+             "blower max %.0f CFM, fuel=%s, fan speeds %u",
+             wall.c_str(), unsigned(d[1] >> 4), unsigned(d[1] & 15), indoor_btu, indoor_max_cfm,
+             fuel[(d[2] >> 2) & 3], unsigned(d[0] >> 4));
+  }
+
+  // 0x8E identification replies: manufacturer id (2B LE), version/revision,
+  // count N, then (N+1) pairs of null-terminated strings (sw version, revision),
+  // serial, 10 bytes of build/test/install dates, then address, zip,
+  // manufacturer, control name, model strings.
+  void decode_ident(uint8_t src, uint8_t nt, const uint8_t *p, uint8_t plen) {
+    if (plen < 6) return;
+    size_t at = 4;
+    auto get_str = [&](char *out, size_t cap) -> bool {
+      size_t o = 0;
+      while (at < plen && p[at] != 0x00) {
+        const char c = char(p[at++]);
+        if (o + 1 < cap) out[o++] = isprint((unsigned char) c) ? c : '.';
+      }
+      out[o] = 0;
+      if (at >= plen) return false;
+      ++at;  // skip the terminator
+      return true;
+    };
+    char tmp[48], serial[48] = "", manu[48] = "", cname[48] = "", model[48] = "";
+    const unsigned pairs = unsigned(p[3]) + 1;
+    for (unsigned i = 0; i < pairs * 2; ++i)
+      if (!get_str(tmp, sizeof(tmp))) return;
+    if (!get_str(serial, sizeof(serial))) return;
+    at += 10;  // sizes + dates block
+    char addr_s[48], zip[16];
+    if (get_str(addr_s, sizeof(addr_s)) && get_str(zip, sizeof(zip)) &&
+        get_str(manu, sizeof(manu)) && get_str(cname, sizeof(cname)))
+      get_str(model, sizeof(model));
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s %s serial %s%s%s", manu[0] ? manu : "?",
+             model[0] ? model : cname, serial[0] ? serial : "?",
+             cname[0] && model[0] ? " " : "", cname[0] && model[0] ? cname : "");
+    ESP_LOGI(TAG, "[%s] IDENTIFICATION from %02X (%s, type %02X): %s", wall.c_str(),
+             src, node_name(src), nt, buf);
+    if (nt == 0x02 || nt == 0x03) indoor_ident = buf;
+    else if (nt == 0x01) stat_ident = buf;
+  }
+
+  // 0x86 diagnostics replies: p[0] echoes the fault type, then null-terminated
+  // ASCII fault-history entries (what the thermostat's dealer menu shows).
+  void decode_diagnostics(uint8_t src, const uint8_t *p, uint8_t plen) {
+    if (plen < 2) return;
+    char buf[200]; size_t o = 0;
+    for (size_t i = 1; i < plen && o + 2 < sizeof(buf); ++i) {
+      const char c = char(p[i]);
+      if (c == 0) { if (o && buf[o - 1] != ' ') { buf[o++] = ';'; buf[o++] = ' '; } }
+      else buf[o++] = isprint((unsigned char) c) ? c : '.';
+    }
+    while (o && (buf[o - 1] == ' ' || buf[o - 1] == ';')) --o;
+    buf[o] = 0;
+    if (!o) return;
+    fault_history = std::string(wall) + " " + buf;
+    ESP_LOGW(TAG, "[%s] FAULT HISTORY from %02X (%s): %s", wall.c_str(), src, node_name(src), buf);
+  }
+
+  // 0x1E DMA-read motor replies. Fully decoded only when the preceding 0x1D
+  // request asked for the status MDI (0x02) from byte 0: speed, torque and CFM
+  // live in the first six bytes (big endian, per kdschlosser/ClimateTalk motor MDI).
+  void decode_motor(const uint8_t *p, uint8_t plen) {
+    // Some replies wrap the MDI like status does (00 <len> <data...>).
+    const uint8_t *d = (plen >= 8 && p[0] == 0x00) ? p + 2 : p;
+    const uint8_t n = uint8_t(plen - (d - p));
+    char hx[64]; to_hex(p, plen < 16 ? plen : 16, hx, sizeof(hx));
+    if (dma_mdi_ == 0x02 && dma_start_ == 0 && n >= 6) {
+      motor_rpm = float((d[0] << 8) | d[1]);
+      motor_cfm = float((d[4] << 8) | d[5]);
+      ESP_LOGI(TAG, "[%s] MOTOR: %.0f RPM, torque %u, %.0f CFM [%s]", wall.c_str(), motor_rpm,
+               unsigned((d[2] << 8) | d[3]), motor_cfm, hx);
+    } else {
+      ESP_LOGI(TAG, "[%s] MOTOR DMA reply (mdi %02X start %u): %s", wall.c_str(),
+               dma_mdi_, dma_start_, hx);
     }
   }
 
@@ -561,8 +696,9 @@ class Monitor {
   }
 
   std::map<std::string, int64_t> flag_since_;
-  std::string last_indoor_line_, last_hp_line_;
+  std::string last_indoor_line_, last_hp_line_, last_stat_line_;
   bool defrost_hp_ = false, indoor_fault_logged_ = false, hp_fault_logged_ = false;
+  uint8_t dma_mdi_ = 0, dma_start_ = 0;  // last 0x1D request, for decoding 0x1E replies
 
   void track_change(uint8_t src, uint8_t dst, uint8_t nt, uint8_t mt, const uint8_t *p, uint8_t plen) {
     // nt (header byte 6) = type of the node that originated the data, so data

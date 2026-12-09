@@ -298,6 +298,99 @@ sensor:
   #     if (std::isnan(v)) return {};
   #     return v;
 
+  # Equipment facts (Tier 2): config appears when the furnace registers after a
+  # power cycle; motor data appears if the thermostat's diagnostic menu asks.
+  - platform: template
+    name: "Heat stages"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_heat_stages;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Cool stages"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_cool_stages;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Furnace BTU output"
+    unit_of_measurement: BTU
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_btu;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Blower max airflow"
+    unit_of_measurement: CFM
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = cn::monitor().indoor_max_cfm;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Blower motor speed"
+    unit_of_measurement: RPM
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().motor_rpm;
+      if (std::isnan(v)) return {};
+      return v;
+
+  # Via-thermostat values (Tier 3): only populate if some node sends GET_STATUS
+  # to the thermostat. Nothing does on a stat+furnace bus today; these come
+  # alive once our own bus-node firmware polls the stat.
+  - platform: template
+    name: "Room temperature (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_room_f;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Room humidity (via stat)"
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_rh;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Heat setpoint (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_heat_sp;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Cool setpoint (via stat)"
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_cool_sp;
+      if (std::isnan(v)) return {};
+      return v;
+
   # Bus health.
   - platform: template
     name: "Bus silence"
@@ -367,3 +460,19 @@ text_sensor:
     name: "Indoor unit type"
     update_interval: 60s
     lambda: return cn::monitor().indoor_type;
+  # Appears when the thermostat's dealer menu queries identification (0x8E).
+  - platform: template
+    name: "Indoor unit identification"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().indoor_ident;
+      if (s.empty()) return {};
+      return s;
+  # Appears when something reads the stored fault history (0x86).
+  - platform: template
+    name: "Fault history"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().fault_history;
+      if (s.empty()) return {};
+      return s;
