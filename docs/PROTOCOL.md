@@ -205,3 +205,14 @@ This firmware never writes equipment menus. Reading them is safe.
 - Heat pump short-cycle fault (`03`): the last 4 cycles each under 3 minutes. The firmware's minimum run and off times are 5 minutes.
 - Cooling is not approved below 55 °F outdoor without a low-ambient kit, hence the cooling lockout.
 - Low 24 V fault below 18 VAC: keep the thermostat's power draw small (the Dial with its converter is well under 2 W).
+
+## External references
+
+- ClimateTalk CT-485 spec documents and web API notes: https://github.com/rrmayer/climate-talk-web-api
+  (protocol framing, message types, MDI layouts — the most complete public spec collection)
+- ClimateTalk Python implementation: https://github.com/kdschlosser/ClimateTalk
+  (per-device MDI decoders under `climatetalk/mdi/`; the gas furnace status layout in
+  `components/comfortnet/comfortnet_monitor.h` follows `mdi/furnace.py` and was confirmed
+  against live captures from this bus)
+- Net485 Arduino implementation: https://github.com/kpishere/Net485
+- esphome-econet (similar ESPHome bus-monitor architecture): https://github.com/esphome-econet

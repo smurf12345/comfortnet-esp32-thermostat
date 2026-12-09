@@ -1,8 +1,12 @@
 #pragma once
 // ComfortNet / ClimateTalk RECEIVE-ONLY bus monitor for ESPHome (ESP-IDF).
-// Equipment: Goodman MBVC2000AA-1AD (network coordinator, addr 0xFF),
-//            CTK02AA thermostat (node type 0x01, addr 0x01 in our captures),
-//            DSZC180361AE heat pump (node type 0x05, addr 0x02 in our captures).
+// Decodes status from whichever equipment reports on the bus, keyed by the
+// originating node type in header byte 6:
+//   0x02 gas furnace / 0x03 air handler  -> indoor_* values
+//   0x05 heat pump                       -> hp_* values
+// Our bus: Amana gas furnace control = network coordinator (addr 0xFF, reports
+// as node type 0x02), ComfortNet thermostat at addr 0x01. Addr 0x02 is
+// registered with the coordinator but never answers (non-communicating AC).
 //
 // What this adds over uart debug:
 //  * every byte is timestamped ON THE ESP32 (esp_timer, microseconds), so
@@ -38,7 +42,10 @@ namespace cn {
 static const char *const TAG = "cn";        // events, summaries
 static const char *const TAGF = "cn.frame";  // raw frames
 
-constexpr int RX_GPIO = 16;
+#ifndef CN_RX_GPIO
+#define CN_RX_GPIO 16  // override per board: platformio_options build_flags -DCN_RX_GPIO=<n>
+#endif
+constexpr int RX_GPIO = CN_RX_GPIO;
 constexpr uint32_t BYTE_US = 1042;     // 10 bits per byte at 9600 8N1
 constexpr int64_t POLL_TIMEOUT_US = 1000000;  // no frame at all within 1 s = unanswered
 constexpr int64_t PARTIAL_RESET_US = 200000;  // drop half-frames after 200 ms idle
@@ -131,8 +138,8 @@ inline const char *node_name(uint8_t addr) {
   switch (addr) {
     case 0x00: return "unassigned/broadcast";
     case 0x01: return "thermostat";
-    case 0x02: return "heat-pump";
-    case 0xFF: return "air-handler/coordinator";
+    case 0x02: return "outdoor-unit";
+    case 0xFF: return "coordinator";
     default: return "addr";
   }
 }
@@ -171,20 +178,30 @@ class Monitor {
   int64_t last_frame_us = 0;
   std::string last_command = "none yet";
   std::string last_sensor_87 = "none yet";
-  // Decoded values (see findings/climatetalk-spec-decodes.md and github-resources.md)
-  float outdoor_f = NAN;            // heat pump sensor reply (0x87)
+  // Decoded values. Status layouts per kdschlosser/ClimateTalk MDI decoders (MIT);
+  // the gas-furnace layout additionally confirmed against live captures
+  // (fan 25%->50% moved d[5]/d[17] 0x32->0x64 and d[13..14] 550->1100 CFM).
+  float outdoor_f = NAN;            // 0x87 sensor reply, if anything reports one
   int64_t outdoor_us = 0;           // when outdoor_f was last received (esp_timer us; 0 = never)
-  float ah_cfm = NAN;               // air handler status bytes 12-13
-  float ah_fan_pct = NAN;           // air handler fan demand actual
-  float hp_heat_actual = NAN;       // heat pump compressor capacity actually running, heat (status d[5])
+  // Indoor unit: filled by whichever of gas furnace (0x02) or air handler (0x03)
+  // reports status on this bus.
+  std::string indoor_type = "unknown";   // "gas furnace" / "air handler"
+  float indoor_cfm = NAN;                // airflow
+  float indoor_fan_pct = NAN;            // fan demand actual
+  float indoor_heat_pct = NAN;           // heat demand
+  float indoor_heat_actual = NAN;        // furnace d[15]; not present in air handler MDI
+  float indoor_cool_actual = NAN;        // furnace d[16]; not present in air handler MDI
+  uint8_t indoor_fault_crit = 0, indoor_fault_minor = 0;   // status d[0]/d[1] (0 = no fault)
+  float indoor_humid_pct = NAN;          // humidification demand
+  float indoor_dehum_pct = NAN, indoor_dehum_actual = NAN;
+  std::string indoor_fan_mode = "unknown";
+  // Heat pump (node type 0x05), if one reports on this bus.
+  float hp_heat_actual = NAN;       // compressor capacity actually running, heat (status d[5])
   float hp_cool_actual = NAN;       // same, cooling (status d[6])
   bool hp_defrost = false;          // heat pump reports defrost
-  uint8_t ah_fault_crit = 0, ah_fault_minor = 0;   // air handler status bytes 0/1 (0 = no fault)
-  uint8_t hp_fault_crit = 0, hp_fault_minor = 0;   // heat pump status bytes 0/1
+  uint8_t hp_fault_crit = 0, hp_fault_minor = 0;   // heat pump status d[0]/d[1]
+  float hp_dehum_pct = NAN, hp_dehum_actual = NAN; // heat pump status d[4] / d[11]
   float stat_dehum_pct = 0;         // thermostat's last dehumidify command (0x62)
-  float ah_dehum_pct = NAN, ah_dehum_actual = NAN;   // air handler status d[11] / d[19]
-  float hp_dehum_pct = NAN, hp_dehum_actual = NAN;   // heat pump status d[4] / d[11]
-  std::string ah_fan_mode = "unknown";
   bool defrost = false, aux_heat = false, emergency_heat = false;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
@@ -248,7 +265,9 @@ class Monitor {
         n.last_poll_gap_ms = uint32_t((f.last_us - n.last_poll_us) / 1000);
         if (n.last_poll_gap_ms > n.max_poll_gap_ms) n.max_poll_gap_ms = n.last_poll_gap_ms;
         if (n.last_poll_gap_ms > n.window_max_poll_gap_ms) n.window_max_poll_gap_ms = n.last_poll_gap_ms;
-        if (n.consec_unanswered > 0)
+        // Only warn about nodes that have answered before; the registered-but-
+        // silent AC at addr 02 is re-polled every ~13 s and would spam forever.
+        if (n.replies > 0 && n.consec_unanswered > 0)
           ESP_LOGW(TAG, "[%s] coordinator re-polled %02X (%s) after %lu ms (unanswered run=%lu)", wall.c_str(),
                    dst, node_name(dst), (unsigned long)n.last_poll_gap_ms, (unsigned long)n.consec_unanswered);
       }
@@ -287,12 +306,12 @@ class Monitor {
     if (mt == 0x87) {
       char hx[32]; to_hex(p, plen < 8 ? plen : 8, hx, sizeof(hx));
       last_sensor_87 = std::string(wall) + " " + hx;
-      if (f.d[6] == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
+      if (f.d[6] == 0x02 || f.d[6] == 0x05) { decode_outdoor(p, plen); if (!std::isnan(outdoor_f)) outdoor_us = f.last_us; }
     }
     if (mt == 0x82) decode_status(f.d[6], p, plen);
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
-    const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && f.d[6] == 0x05) ||
-                         (mt == 0x82 && (f.d[6] == 0x03 || f.d[6] == 0x05));
+    const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (f.d[6] == 0x02 || f.d[6] == 0x05)) ||
+                         (mt == 0x82 && (f.d[6] == 0x02 || f.d[6] == 0x03 || f.d[6] == 0x05));
     if (!decoded) track_change(src, dst, f.d[6], mt, p, plen);
   }
 
@@ -462,31 +481,56 @@ class Monitor {
     }
   }
 
-  // 0x82 status replies. Layouts: kdschlosser/ClimateTalk MDI decoders (MIT), checked against our captures.
+  // 0x82 status replies, dispatched on the originating node type (header byte 6).
+  // Layouts: kdschlosser/ClimateTalk MDI decoders (MIT). Gas furnace layout also
+  // checked against our live captures:
+  //   d[0] critical fault   d[1] minor fault     d[2] heat demand      d[3] cool demand
+  //   d[4] fan mode         d[5] fan demand      d[6] fan rate         d[7] fan delay
+  //   d[8] defrost          d[9] emergency heat  d[10] aux heat        d[11] humidify
+  //   d[12] dehumidify      d[13..14] CFM (LE)   d[15] heat actual     d[16] cool actual
+  //   d[17] fan actual      d[18] fan rate act.  d[19] fan delay rem.  d[20] humid act.
+  //   d[21] dehumidify actual     (all demand/actual percentages are value/2)
   void decode_status(uint8_t nt, const uint8_t *p, uint8_t plen) {
     if (plen < 4 || p[0] != 0x00) return;
     const uint8_t *d = p + 2;
     const uint8_t n = uint8_t(plen - 2);
     char line[220];
-    if (nt == 0x03 && n >= 20) {  // air handler
+    if (nt == 0x02 && n >= 22) {  // gas furnace
+      const float cfm = float(d[13] | (d[14] << 8));
+      snprintf(line, sizeof(line),
+               "FURNACE: fan %s demand %.1f%% actual %.1f%% %.0f CFM rate=%u | heat %.1f%% (actual %.1f%%) "
+               "cool %.1f%% (actual %.1f%%) | defrost %.1f%% emergency %.1f%% aux %.1f%% | "
+               "humid %.1f%% dehum %.1f%% (actual %.1f%%) | faults %02X/%02X",
+               fan_mode_name(d[4]), pct(d[5]), pct(d[17]), cfm, d[6], pct(d[2]), pct(d[15]),
+               pct(d[3]), pct(d[16]), pct(d[8]), pct(d[9]), pct(d[10]),
+               pct(d[11]), pct(d[12]), pct(d[21]), d[0], d[1]);
+      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_indoor_line_ = line; }
+      indoor_type = "gas furnace";
+      indoor_cfm = cfm; indoor_fan_pct = pct(d[17]); indoor_fan_mode = fan_mode_name(d[4]);
+      indoor_heat_pct = pct(d[2]); indoor_heat_actual = pct(d[15]); indoor_cool_actual = pct(d[16]);
+      indoor_fault_crit = d[0]; indoor_fault_minor = d[1];
+      indoor_humid_pct = pct(d[11]); indoor_dehum_pct = pct(d[12]); indoor_dehum_actual = pct(d[21]);
+      edge("DEFROST", d[8] > 0, defrost, pct(d[8]));
+      edge("EMERGENCY HEAT", d[9] > 0, emergency_heat, pct(d[9]));
+      edge("AUX HEAT", d[10] > 0, aux_heat, pct(d[10]));
+      indoor_fault(d[0], d[1]);
+    } else if (nt == 0x03 && n >= 20) {  // air handler
       const float cfm = float(d[12] | (d[13] << 8));
       snprintf(line, sizeof(line),
                "AIR HANDLER: fan %s demand %.1f%% actual %.1f%% %.0f CFM | heat %.1f%% defrost %.1f%% "
                "emergency %.1f%% aux %.1f%% | humid %.1f%% dehum %.1f%% | faults %02X/%02X",
                fan_mode_name(d[3]), pct(d[4]), pct(d[15]), cfm, pct(d[2]), pct(d[7]), pct(d[8]), pct(d[9]),
                pct(d[10]), pct(d[11]), d[0], d[1]);
-      if (line != last_ah_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_ah_line_ = line; }
-      ah_cfm = cfm; ah_fan_pct = pct(d[15]); ah_fan_mode = fan_mode_name(d[3]);
-      ah_fault_crit = d[0]; ah_fault_minor = d[1];
-      ah_dehum_pct = pct(d[11]); ah_dehum_actual = pct(d[19]);
+      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_indoor_line_ = line; }
+      indoor_type = "air handler";
+      indoor_cfm = cfm; indoor_fan_pct = pct(d[15]); indoor_fan_mode = fan_mode_name(d[3]);
+      indoor_heat_pct = pct(d[2]);
+      indoor_fault_crit = d[0]; indoor_fault_minor = d[1];
+      indoor_humid_pct = pct(d[10]); indoor_dehum_pct = pct(d[11]); indoor_dehum_actual = pct(d[19]);
       edge("DEFROST (air handler)", d[7] > 0, defrost, pct(d[7]));
       edge("EMERGENCY HEAT (air handler)", d[8] > 0, emergency_heat, pct(d[8]));
       edge("AUX HEAT STRIPS (air handler)", d[9] > 0, aux_heat, pct(d[9]));
-      if ((d[0] || d[1]) && !ah_fault_logged_) {
-        ESP_LOGW(TAG, "[%s] AIR HANDLER FAULT critical=%02X minor=%02X", wall.c_str(), d[0], d[1]);
-        ah_fault_logged_ = true;
-      }
-      if (!d[0] && !d[1]) ah_fault_logged_ = false;
+      indoor_fault(d[0], d[1]);
     } else if (nt == 0x05 && n >= 12) {  // heat pump
       snprintf(line, sizeof(line),
                "HEAT PUMP: heat %.1f%% (actual %.1f%%) cool %.1f%% (actual %.1f%%) defrost %.1f%% fan %.1f%% "
@@ -496,9 +540,9 @@ class Monitor {
       hp_heat_actual = pct(d[5]); hp_cool_actual = pct(d[6]); this->hp_defrost = d[7] > 0;
       hp_fault_crit = d[0]; hp_fault_minor = d[1];
       hp_dehum_pct = pct(d[4]); hp_dehum_actual = pct(d[11]);
-      bool hp_defrost = defrost_hp_;
-      edge("DEFROST (heat pump)", d[7] > 0, hp_defrost, pct(d[7]));
-      defrost_hp_ = hp_defrost;
+      bool hp_defrost_edge = defrost_hp_;
+      edge("DEFROST (heat pump)", d[7] > 0, hp_defrost_edge, pct(d[7]));
+      defrost_hp_ = hp_defrost_edge;
       if ((d[0] || d[1]) && !hp_fault_logged_) {
         ESP_LOGW(TAG, "[%s] HEAT PUMP FAULT critical=%02X minor=%02X", wall.c_str(), d[0], d[1]);
         hp_fault_logged_ = true;
@@ -507,13 +551,22 @@ class Monitor {
     }
   }
 
+  void indoor_fault(uint8_t crit, uint8_t minor) {
+    if ((crit || minor) && !indoor_fault_logged_) {
+      ESP_LOGW(TAG, "[%s] %s FAULT critical=%02X minor=%02X", wall.c_str(),
+               indoor_type == "air handler" ? "AIR HANDLER" : "FURNACE", crit, minor);
+      indoor_fault_logged_ = true;
+    }
+    if (!crit && !minor) indoor_fault_logged_ = false;
+  }
+
   std::map<std::string, int64_t> flag_since_;
-  std::string last_ah_line_, last_hp_line_;
-  bool defrost_hp_ = false, ah_fault_logged_ = false, hp_fault_logged_ = false;
+  std::string last_indoor_line_, last_hp_line_;
+  bool defrost_hp_ = false, indoor_fault_logged_ = false, hp_fault_logged_ = false;
 
   void track_change(uint8_t src, uint8_t dst, uint8_t nt, uint8_t mt, const uint8_t *p, uint8_t plen) {
-    // nt (header byte 6) = type of the node that originated the data, so relayed
-    // heat-pump status and air-handler status are tracked separately.
+    // nt (header byte 6) = type of the node that originated the data, so data
+    // relayed for different node types is tracked separately.
     const uint32_t key = (uint32_t(src) << 24) | (uint32_t(dst) << 16) | (uint32_t(nt) << 8) | mt;
     std::vector<uint8_t> now(p, p + plen);
     auto it = last_payload_.find(key);
@@ -585,7 +638,7 @@ inline void start() {
   c.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
   c.source_clk = UART_SCLK_DEFAULT;
   esp_err_t e1 = uart_param_config(PORT, &c);
-  // TX, RTS, CTS: not connected. Only GPIO16 is routed (RX).
+  // TX, RTS, CTS: not connected. Only the RX GPIO is routed.
   esp_err_t e2 = uart_set_pin(PORT, UART_PIN_NO_CHANGE, RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   // 4 KB RX ring buffer, NO TX buffer, no event queue.
   esp_err_t e3 = uart_driver_install(PORT, 4096, 0, 0, nullptr, 0);
@@ -622,7 +675,7 @@ inline void service(const std::string &wall, bool log_all) {
 
 inline float uptime_s() { return esp_timer_get_time() / 1e6f; }
 inline float node_value(uint8_t addr, int which) { return monitor().node_value(addr, which, esp_timer_get_time()); }
-// Seconds since the last outdoor-temperature reading from the heat pump (NAN = none yet).
+// Seconds since the last outdoor-temperature reading (NAN = none yet).
 inline float outdoor_age_s() {
   const int64_t t = monitor().outdoor_us;
   return t ? (esp_timer_get_time() - t) / 1e6f : NAN;

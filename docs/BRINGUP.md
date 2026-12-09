@@ -16,7 +16,11 @@ Know these before you put the Dial on a live system:
 
 Goal: see your bus and confirm your equipment behaves like the tested system.
 
-1. Flash `sniffer/goodman-sniffer.yaml` to any ESP32 DevKit (`comfortnet_monitor.h` goes in the same folder).
+1. Flash `sniffer/goodman-sniffer.yaml` to any ESP32 DevKit (or `sniffer/goodman-sniffer-atoms3.yaml`
+   to an M5Stack AtomS3 on the Atomic RS-485 base). The monitor code is fetched automatically
+   from this repo via `external_components` — no local `.h` file needed. To run a device
+   straight off the repo, a local yaml containing just a `packages:` entry pointing at
+   `sniffer/goodman-sniffer-atoms3.yaml` (plus your secrets) is enough; see the file header.
 2. Wire it as described in the file header:
    - module TXD → GPIO16, through the divider if the module runs on 5 V;
    - module **RXD tied to 3V3**, so the module can never transmit;

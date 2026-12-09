@@ -1,5 +1,6 @@
-# Goodman ComfortNet - ESP32 Receive-Only Monitor  (v4: + dehumidify capture)
-# Tested with: Goodman DSZC180361AE + MBVC2000AA-1AD + CTK02AA
+# Goodman/Amana ComfortNet - ESP32 Receive-Only Monitor
+# (v5: modular status decode - gas furnace / air handler / heat pump, keyed by
+# the node type each unit reports on the bus.)
 #
 # RECEIVE ONLY. The UART is set up in comfortnet_monitor.h with an RX pin
 # (GPIO16) and NO TX pin, a zero-size TX buffer, and no write calls anywhere.
@@ -8,22 +9,28 @@
 #   RS-485 module TXD (its TTL output) -> GPIO16. ESP32 pins are 3.3 V only:
 #       power the module from 3V3, or (module on 5 V) use the 10k/20k divider.
 #   RS-485 module RXD (its TTL input)  -> 3V3 (hold it HIGH so it never transmits)
-#   Module A+ / B- -> terminals 1 / 2, alongside the CTK02. 120R switch OFF.
+#   Module A+ / B- -> terminals 1 / 2, alongside the thermostat. 120R switch OFF.
 #   Module GND -> ESP32 GND. ESP32 on USB power only - nothing to R or C.
 #
-# Put comfortnet_monitor.h in the same folder as this file
-# (/config/esphome/ in the Home Assistant ESPHome add-on).
+# The monitor code is fetched from GitHub by external_components below - no
+# local .h file needed (it lives in components/comfortnet in the repo).
 
 esphome:
   name: goodman-sniffer
   friendly_name: Goodman ComfortNet Monitor
-  comment: Receive-only ClimateTalk monitor (v4, dehumidify capture)
-  includes:
-    - comfortnet_monitor.h
+  comment: Receive-only ClimateTalk monitor (v5, modular status decode)
   on_boot:
     priority: -10
     then:
       - lambda: cn::start();
+
+external_components:
+  - source: github://smurf12345/comfortnet-esp32-thermostat@main
+    components: [comfortnet]
+    refresh: 1d
+
+# Pulls comfortnet_monitor.h into the build (see components/comfortnet).
+comfortnet:
 
 esp32:
   board: esp32dev
@@ -105,7 +112,7 @@ button:
     name: "Restart sniffer"
 
 sensor:
-  # Thermostat (address 01): how fast it answers the air handler's polls.
+  # Thermostat (address 01): how fast it answers the coordinator's polls.
   - platform: template
     name: "Thermostat reply time (avg)"
     unit_of_measurement: ms
@@ -124,8 +131,10 @@ sensor:
     accuracy_decimals: 1
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
+  # Addr 02: on our bus this is registered with the coordinator but never
+  # answers (non-communicating outdoor AC); on a heat-pump system it answers.
   - platform: template
-    name: "Heat pump polls unanswered"
+    name: "Outdoor unit polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 5s
@@ -150,7 +159,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().ah_cfm;
+      float v = cn::monitor().indoor_cfm;
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -160,7 +169,7 @@ sensor:
     accuracy_decimals: 1
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().ah_fan_pct;
+      float v = cn::monitor().indoor_fan_pct;
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -171,16 +180,37 @@ sensor:
     update_interval: 5s
     lambda: return cn::monitor().stat_demand_pct;
   - platform: template
-    name: "Heat pump cool actual"
+    name: "Indoor heat demand"
     unit_of_measurement: "%"
+    state_class: measurement
     accuracy_decimals: 1
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().hp_cool_actual;
+      float v = cn::monitor().indoor_heat_pct;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor heat actual"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_heat_actual;
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
+    name: "Indoor cool actual"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_cool_actual;
       if (std::isnan(v)) return {};
       return v;
 
-  # Dehumidify (v4): what the thermostat asks for and what the equipment reports.
+  # Humidify/dehumidify: what the thermostat asks for and what the unit reports.
   - platform: template
     name: "Thermostat dehumidify demand"
     unit_of_measurement: "%"
@@ -189,30 +219,30 @@ sensor:
     update_interval: 5s
     lambda: return cn::monitor().stat_dehum_pct;
   - platform: template
-    name: "Air handler dehumidify demand"
+    name: "Indoor humidify demand"
     unit_of_measurement: "%"
     accuracy_decimals: 1
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().ah_dehum_pct;
+      float v = cn::monitor().indoor_humid_pct;
       if (std::isnan(v)) return {};
       return v;
   - platform: template
-    name: "Air handler dehumidify actual"
+    name: "Indoor dehumidify demand"
     unit_of_measurement: "%"
     accuracy_decimals: 1
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().ah_dehum_actual;
+      float v = cn::monitor().indoor_dehum_pct;
       if (std::isnan(v)) return {};
       return v;
   - platform: template
-    name: "Heat pump dehumidify demand"
+    name: "Indoor dehumidify actual"
     unit_of_measurement: "%"
     accuracy_decimals: 1
     update_interval: 15s
     lambda: |-
-      float v = cn::monitor().hp_dehum_pct;
+      float v = cn::monitor().indoor_dehum_actual;
       if (std::isnan(v)) return {};
       return v;
 
@@ -261,11 +291,12 @@ binary_sensor:
     device_class: problem
     lambda: |-
       auto &m = cn::monitor();
-      return m.ah_fault_crit || m.ah_fault_minor || m.hp_fault_crit || m.hp_fault_minor;
+      return m.indoor_fault_crit || m.indoor_fault_minor || m.hp_fault_crit || m.hp_fault_minor;
   - platform: template
     name: "Thermostat answering polls"
     lambda: |-
-      return cn::node_value(0x01, 6) > 0 && cn::node_value(0x01, 5) < 5.0f;
+      // Poll bursts for addr 01 are up to ~9 s apart; 12 s avoids ON/OFF flapping.
+      return cn::node_value(0x01, 6) > 0 && cn::node_value(0x01, 5) < 12.0f;
 
 text_sensor:
   - platform: template
@@ -279,4 +310,8 @@ text_sensor:
   - platform: template
     name: "Blower fan mode"
     update_interval: 15s
-    lambda: return cn::monitor().ah_fan_mode;
+    lambda: return cn::monitor().indoor_fan_mode;
+  - platform: template
+    name: "Indoor unit type"
+    update_interval: 60s
+    lambda: return cn::monitor().indoor_type;
