@@ -225,6 +225,7 @@ class Monitor {
   std::string stat_temp_scale = "unknown";
   std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
+  uint8_t stat_system_mode = 0xFF, stat_fan_setting = 0xFF;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
@@ -649,6 +650,8 @@ class Monitor {
       stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
       if (n >= 29) stat_rh = d[28];
+      if (n >= 3) stat_system_mode = d[2];
+      if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
                "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% setpoints heat %.0f cool %.0f "

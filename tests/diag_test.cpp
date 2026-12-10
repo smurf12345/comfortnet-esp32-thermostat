@@ -433,13 +433,15 @@ static void test_monitor_hint() {
   // about (thermostat), even if the coordinator stamps its own type (furnace) on it.
   cn::Monitor m;
   m.self_addr = 0x03; m.self_req_type = 0x01;
-  std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
-  st[0] = 0x00; st[1] = 0x1F; st[9] = 0x40; st[10] = 0x04;
+  std::vector<uint8_t> st(33, 0);   // 2-byte status header + 31 MDI bytes
+  st[0] = 0x00; st[1] = 0x1F; st[4] = 3; st[9] = 0x40; st[10] = 0x04;
   st[11] = 68; st[12] = 75; st[30] = 41;
+  st[32] = 1;
   st[14] = 0x13; st[15] = 0x2D;
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
   CHECK(std::isnan(m.stat_room_f) && m.stat_display_temp_raw == 0x4004 &&
-        m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
+        m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41 &&
+        m.stat_system_mode == 3 && m.stat_fan_setting == 1);
   CHECK(m.stat_status_us == 5000000);
   CHECK(m.stat_value(m.stat_rh, 45000000, true, 20000000) == 41);
   CHECK(std::isnan(m.stat_value(m.stat_rh, 45000001, true, 20000000)));
