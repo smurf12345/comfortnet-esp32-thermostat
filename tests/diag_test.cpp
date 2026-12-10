@@ -119,11 +119,6 @@ struct Bus {
 };
 
 static void test_allow_list() {
-  uint8_t degrees = 0;
-  CHECK(ctd::setpoint_to_bcd(64) == 0x64);
-  CHECK(ctd::setpoint_from_bcd(0x64, degrees) && degrees == 64);
-  CHECK(!ctd::setpoint_from_bcd(0x6A, degrees));
-
   int allowed = 0;
   for (int mt = 0; mt < 256; ++mt) {
     Out o; ctd::build(o, 0xFF, 3, 2, 0, 0, 0, uint8_t(mt), 0x20, nullptr, 0, "t");
@@ -159,14 +154,14 @@ static void test_allow_list() {
     return frame;
   };
   Out setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                            ctd::CTL_HEAT_SETPOINT, 0, 0x68);
+                            ctd::CTL_HEAT_SETPOINT, 0, 68);
   CHECK(!ctd::allowed_out(setting_out));
   CHECK(ctd::allowed_out(setting_out, true));
   setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                        ctd::CTL_COOL_SETPOINT, 0, 0x60);
+                        ctd::CTL_COOL_SETPOINT, 0, 60);
   CHECK(ctd::allowed_out(setting_out, true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                  ctd::CTL_COOL_SETPOINT, 0, 0x59), true));
+                                  ctd::CTL_COOL_SETPOINT, 0, 59), true));
   setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
                         ctd::CTL_SYSTEM_MODE, 0, 3);
   CHECK(ctd::allowed_out(setting_out, true));
@@ -175,21 +170,17 @@ static void test_allow_list() {
   CHECK(ctd::allowed_out(setting_out, true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x5E, 0, 40), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x64, 0, 60), true));
-  CHECK(!ctd::allowed_out(setting(0xFF, ctd::NODE_TYPE, 0, 0, 0, ctd::CTL_HEAT_SETPOINT, 0, 0x68), true));
+  CHECK(!ctd::allowed_out(setting(0xFF, ctd::NODE_TYPE, 0, 0, 0, ctd::CTL_HEAT_SETPOINT, 0, 68), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 1, 0x01, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 0x68), true));
+                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, 0x01, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 0x68), true));
+                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
                                  ctd::CTL_FAN_MODE, 0, 2), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 0x49), true));
+                                 ctd::CTL_HEAT_SETPOINT, 0, 49), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_COOL_SETPOINT, 0, 0x91), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 0x6A), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 0x40), true));
+                                 ctd::CTL_COOL_SETPOINT, 0, 91), true));
   // "Get" requests must be empty and go to the coordinator.
   const uint8_t q[1] = {0x00};
   Out o; ctd::build(o, 0xFF, 3, 2, 2, 1, 0, 0x02, 0x20, q, 1, "t"); CHECK(!ctd::allowed_out(o));
@@ -308,21 +299,18 @@ static void test_thermostat_settings() {
     b.poll(0x03); b.run(300);  // ACK the poll; setting waits in the node's response queue
     b.poll(0x03); b.run(300);  // coordinator polls again; the setting is sent
     const Out &out = b.last();
-    const uint8_t wire_value = command == ctd::CTL_HEAT_SETPOINT || command == ctd::CTL_COOL_SETPOINT
-                                   ? ctd::setpoint_to_bcd(value)
-                                   : value;
     const uint8_t expected[14] = {ctd::THERMOSTAT_ADDR, 0x03, 0x02, 0, 0, 0, ctd::NODE_TYPE,
-                                  0x03, 0x20, 0x04, command, 0, 0, wire_value};
+                                  0x03, 0x20, 0x04, command, 0, 0, value};
     CHECK(out.len == 16 && memcmp(out.d, expected, sizeof(expected)) == 0);
     CHECK(ctd::allowed_out(out, true) && b.nd.st.controls_sent > 0);
-    std::vector<uint8_t> reply = {command, 0, 0, wire_value};
+    std::vector<uint8_t> reply = {command, 0, 0, value};
     b.rx(mk(0x03, ctd::THERMOSTAT_ADDR, 0x02, 0, 0, 0, ctd::STAT_TYPE, 0x83, 0x20,
             reply, b.now));
     b.run(300);
     CHECK(b.nd.st.control_replies > 0 && b.nd.outbox_size() == 0);
   };
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_UNKNOWN);
-  send_setting(ctd::CTL_HEAT_SETPOINT, 64);
+  send_setting(ctd::CTL_HEAT_SETPOINT, 68);
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
   send_setting(ctd::CTL_COOL_SETPOINT, 73);
   send_setting(ctd::CTL_SYSTEM_MODE, 3);
