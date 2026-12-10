@@ -47,6 +47,9 @@ The exposed settings are:
 The heat and cool setpoint controls start without a value. A fresh thermostat
 status report populates them with the current setpoints; Home Assistant changes
 are shown optimistically and reconciled against the next status report.
+Periodic template entities continue updating in Home Assistant, but identical
+numeric and text states are filtered to avoid repeated state logs. Time-based
+metrics can still change while the bus is quiet.
 Reported values within the Fahrenheit control ranges populate the entities even
 if the thermostat's configuration reply omits its scale byte. If the scale is
 unknown, setpoint writes proceed as Fahrenheit only when the write gate is ON,

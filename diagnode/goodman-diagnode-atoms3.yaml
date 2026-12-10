@@ -295,42 +295,50 @@ button:
   - platform: restart
     name: "Restart sniffer"
 
+# Keep periodic template polling for Home Assistant, but publish only state changes.
 sensor:
   # Our own bus node (all "unknown" while the join switch is OFF).
   - platform: template
     name: "Bus node address"
     icon: mdi:numeric
     accuracy_decimals: 0
+    filters: &only_changed_numeric
+      - delta: 0.0001
     update_interval: 5s
     lambda: return ctd::address();
   - platform: template
     name: "Bus node last polled"
     unit_of_measurement: s
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return ctd::seconds_since_poll();
   - platform: template
     name: "Bus node polls answered"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return ctd::polls_answered();
   - platform: template
     name: "Bus node reply time (avg)"
     unit_of_measurement: ms
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return ctd::reply_time_ms();
   - platform: template
     name: "Thermostat read requests answered"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return ctd::requests_answered();
   - platform: template
     name: "Thermostat read requests failed"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return ctd::requests_failed();
   # Seconds since the thermostat last answered a status request (config reads
@@ -339,6 +347,7 @@ sensor:
     name: "Thermostat status age"
     unit_of_measurement: s
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: return ctd::seconds_since_reply();
 
@@ -347,18 +356,21 @@ sensor:
     name: "Thermostat reply time (avg)"
     unit_of_measurement: ms
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return cn::node_value(0x01, 2);
   - platform: template
     name: "Thermostat polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::node_value(0x01, 3);
   - platform: template
     name: "Thermostat last heard"
     unit_of_measurement: s
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
   # Address 02 can host different node types; its role comes from node-list 0x14.
@@ -366,6 +378,7 @@ sensor:
     name: "Address 02 polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::node_value(0x02, 3);
 
@@ -376,6 +389,7 @@ sensor:
     device_class: temperature
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().outdoor_f;
@@ -386,6 +400,7 @@ sensor:
     unit_of_measurement: CFM
     state_class: measurement
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_cfm;
@@ -396,6 +411,7 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_fan_pct;
@@ -406,6 +422,7 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::monitor().stat_demand_pct;
   - platform: template
@@ -413,6 +430,7 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_heat_pct;
@@ -423,6 +441,7 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_heat_actual;
@@ -433,6 +452,7 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_cool_actual;
@@ -445,12 +465,14 @@ sensor:
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::monitor().stat_dehum_pct;
   - platform: template
     name: "Indoor humidify demand"
     unit_of_measurement: "%"
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_humid_pct;
@@ -460,6 +482,7 @@ sensor:
     name: "Indoor dehumidify demand"
     unit_of_measurement: "%"
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_dehum_pct;
@@ -469,6 +492,7 @@ sensor:
     name: "Indoor dehumidify actual"
     unit_of_measurement: "%"
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().indoor_dehum_actual;
@@ -510,6 +534,7 @@ sensor:
   - platform: template
     name: "Heat stages"
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 60s
     lambda: |-
       float v = cn::monitor().indoor_heat_stages;
@@ -518,6 +543,7 @@ sensor:
   - platform: template
     name: "Cool stages"
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 60s
     lambda: |-
       float v = cn::monitor().indoor_cool_stages;
@@ -527,6 +553,7 @@ sensor:
     name: "Furnace BTU output"
     unit_of_measurement: BTU
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 60s
     lambda: |-
       float v = cn::monitor().indoor_btu;
@@ -536,6 +563,7 @@ sensor:
     name: "Blower max airflow"
     unit_of_measurement: CFM
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 60s
     lambda: |-
       float v = cn::monitor().indoor_max_cfm;
@@ -546,6 +574,7 @@ sensor:
     unit_of_measurement: RPM
     state_class: measurement
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 15s
     lambda: |-
       float v = cn::monitor().motor_rpm;
@@ -560,6 +589,7 @@ sensor:
     device_class: temperature
     state_class: measurement
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_room_f, esp_timer_get_time(),
@@ -570,6 +600,7 @@ sensor:
   - platform: template
     name: "Thermostat display temperature (raw)"
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_display_temp_raw, esp_timer_get_time(),
@@ -583,6 +614,7 @@ sensor:
     device_class: humidity
     state_class: measurement
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_rh, esp_timer_get_time(),
@@ -595,6 +627,7 @@ sensor:
     unit_of_measurement: "°F"
     device_class: temperature
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_heat_sp, esp_timer_get_time(),
@@ -607,6 +640,7 @@ sensor:
     unit_of_measurement: "°F"
     device_class: temperature
     accuracy_decimals: 0
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_cool_sp, esp_timer_get_time(),
@@ -620,30 +654,36 @@ sensor:
     name: "Bus silence"
     unit_of_measurement: s
     accuracy_decimals: 1
+    filters: *only_changed_numeric
     update_interval: 5s
     lambda: return cn::bus_silence_s();
   - platform: template
     name: "Bus frames"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return float(cn::decoder().good);
   - platform: template
     name: "Bus bad frames"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return float(cn::decoder().bad);
   - platform: template
     name: "Frames lost (queue)"
     accuracy_decimals: 0
     state_class: total_increasing
+    filters: *only_changed_numeric
     update_interval: 30s
     lambda: return float(cn::queue_overflow());
   - platform: uptime
     name: "Sniffer uptime"
+    filters: *only_changed_numeric
   - platform: wifi_signal
     name: "Sniffer Wi-Fi signal"
+    filters: *only_changed_numeric
     update_interval: 60s
 
 binary_sensor:
@@ -676,30 +716,42 @@ text_sensor:
   - platform: template
     name: "Bus node status"
     icon: mdi:lan
+    filters: &only_changed_text
+      - lambda: |-
+          static std::string last_state;
+          if (x == last_state) return {};
+          last_state = x;
+          return x;
     update_interval: 5s
     lambda: return ctd::status();
   - platform: template
     name: "Last thermostat command"
+    filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().last_command;
   - platform: template
     name: "Thermostat call"
+    filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().stat_mode;
   - platform: template
     name: "Thermostat display scale"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: return cn::monitor().stat_temp_scale;
   - platform: template
     name: "Blower fan mode"
+    filters: *only_changed_text
     update_interval: 15s
     lambda: return cn::monitor().indoor_fan_mode;
   - platform: template
     name: "Indoor unit type"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: return cn::monitor().indoor_type;
   - platform: template
     name: "Indoor unit model number"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: |-
       auto &s = cn::monitor().indoor_model_number;
@@ -707,6 +759,7 @@ text_sensor:
       return s;
   - platform: template
     name: "Indoor unit serial number"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: |-
       auto &s = cn::monitor().indoor_serial_number;
@@ -715,6 +768,7 @@ text_sensor:
   # Appears when the thermostat's dealer menu queries identification (0x8E).
   - platform: template
     name: "Indoor unit identification"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: |-
       auto &s = cn::monitor().indoor_ident;
@@ -723,6 +777,7 @@ text_sensor:
   # Appears when something reads the stored fault history (0x86).
   - platform: template
     name: "Fault history"
+    filters: *only_changed_text
     update_interval: 60s
     lambda: |-
       auto &s = cn::monitor().fault_history;
