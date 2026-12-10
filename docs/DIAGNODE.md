@@ -44,6 +44,10 @@ The exposed settings are:
 | System mode | `05` | Off `00`, Cool `01`, Auto `02`, Heat `03` |
 | Fan mode | `07` | Auto `00`, On/manual `01` |
 
+The heat and cool setpoint controls start without a value. A fresh thermostat
+status report populates them with the current setpoints; Home Assistant changes
+are shown optimistically and reconciled against the next status report.
+
 Setpoint writes are rejected until the thermostat configuration confirms Fahrenheit. Commands are
 sent one at a time in response to a poll, and are not replayed after a rejoin or reboot. The response
 counter records thermostat `83` replies; a link ACK alone does not mean the requested setting took
@@ -201,6 +205,7 @@ was switched OFF stays OFF.
 | sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |
 | sensors **Thermostat read requests answered / failed**, **Thermostat status age** | health of the polling |
 | sensor **Thermostat display temperature (raw)** and text sensor **Thermostat display scale** | raw MDI word and selected Fahrenheit/Celsius setting; not a calibrated room-temperature value |
+| text sensors **Indoor unit model number / serial number** | separate values from the indoor unit's identification response (`0x8E`) |
 
 ## Testing without a furnace
 

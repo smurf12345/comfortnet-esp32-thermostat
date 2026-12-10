@@ -208,8 +208,10 @@ class Monitor {
   // Tier-2 opportunistic decodes: appear when equipment registers (0x81 config),
   // or when the thermostat's dealer/diagnostic menus query the bus (0x8E ident,
   // 0x86 fault history, 0x1D/0x1E ECM motor data).
-  std::string indoor_ident;              // model/board, firmware, and serial from 0x8E
-  std::string stat_ident;                // same, from the thermostat (type 0x01)
+  std::string indoor_ident;              // combined identification from 0x8E
+  std::string indoor_model_number, indoor_serial_number;
+  std::string stat_ident;                // combined thermostat identification from 0x8E
+  std::string stat_model_number, stat_serial_number;
   float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
   float indoor_btu = NAN;                // config d[4] * 1000
   float indoor_max_cfm = NAN;            // config d[7..8] (big endian)
@@ -702,12 +704,15 @@ class Monitor {
     bool short_layout = p[3] == 1 && get_str(model_board, sizeof(model_board)) &&
                         get_str(firmware, sizeof(firmware)) &&
                         get_str(serial, sizeof(serial));
+    std::string model_number, serial_number;
     if (short_layout) {
       for (size_t i = at; i < plen; ++i)
         if (p[i] != 0) { short_layout = false; break; }
     }
     char buf[160];
     if (short_layout) {
+      model_number = model_board;
+      serial_number = serial;
       snprintf(buf, sizeof(buf), "%s fw %s serial %s", model_board, firmware, serial);
     } else {
       at = 4;
@@ -721,14 +726,23 @@ class Monitor {
       if (get_str(addr_s, sizeof(addr_s)) && get_str(zip, sizeof(zip)) &&
           get_str(manu, sizeof(manu)) && get_str(cname, sizeof(cname)))
         get_str(model, sizeof(model));
+      model_number = model[0] ? model : cname;
+      serial_number = serial;
       snprintf(buf, sizeof(buf), "%s %s serial %s%s%s", manu[0] ? manu : "?",
                model[0] ? model : cname, serial[0] ? serial : "?",
                cname[0] && model[0] ? " " : "", cname[0] && model[0] ? cname : "");
     }
     ESP_LOGI(TAG, "[%s] IDENTIFICATION from %02X (%s, type %02X): %s", wall.c_str(),
              src, node_name(src), nt, buf);
-    if (nt == 0x02 || nt == 0x03) indoor_ident = buf;
-    else if (nt == 0x01) stat_ident = buf;
+    if (nt == 0x02 || nt == 0x03) {
+      indoor_ident = buf;
+      indoor_model_number = model_number;
+      indoor_serial_number = serial_number;
+    } else if (nt == 0x01) {
+      stat_ident = buf;
+      stat_model_number = model_number;
+      stat_serial_number = serial_number;
+    }
   }
 
   // 0x86 diagnostics replies: p[0] echoes the fault type, then null-terminated

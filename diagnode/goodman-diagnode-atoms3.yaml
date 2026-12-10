@@ -107,6 +107,24 @@ interval:
           auto t = id(ha_time).now();
           ctd::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"),
                        id(log_all_frames).state);
+          static int64_t last_synced_status_us = 0;
+          auto &monitor = cn::monitor();
+          const int64_t status_us = monitor.stat_status_us;
+          if (status_us && status_us != last_synced_status_us) {
+            last_synced_status_us = status_us;
+            const int64_t poll_interval_us =
+                int64_t(ctd::node().request_every_s.load()) * 1000000;
+            const bool polling = ctd::node().requests_enabled.load();
+            const int64_t now = esp_timer_get_time();
+            const float heat = monitor.stat_value(monitor.stat_heat_sp, now, polling, poll_interval_us);
+            const float cool = monitor.stat_value(monitor.stat_cool_sp, now, polling, poll_interval_us);
+            if (monitor.stat_temp_scale_id.load() == cn::TEMP_SCALE_FAHRENHEIT) {
+              if (std::isfinite(heat) && heat >= 50 && heat <= 90)
+                id(heat_setpoint_write).publish_state(heat);
+              if (std::isfinite(cool) && cool >= 60 && cool <= 90)
+                id(cool_setpoint_write).publish_state(cool);
+            }
+          }
 
 switch:
   # OFF = silent, exactly like the sniffer. ON = join the bus as a Diagnostic
@@ -158,7 +176,7 @@ number:
     initial_value: 60
     optimistic: true
     restore_value: true
-  - platform: template
+  - platform: comfortnet_diag
     id: heat_setpoint_write
     name: "Thermostat: heat setpoint command"
     icon: mdi:fire
@@ -167,11 +185,10 @@ number:
     min_value: 50
     max_value: 90
     step: 1
-    initial_value: 68
     optimistic: true
     set_action:
       - lambda: ctd::set_heat_setpoint_f(x);
-  - platform: template
+  - platform: comfortnet_diag
     id: cool_setpoint_write
     name: "Thermostat: cool setpoint command"
     icon: mdi:snowflake
@@ -180,7 +197,6 @@ number:
     min_value: 60
     max_value: 90
     step: 1
-    initial_value: 73
     optimistic: true
     set_action:
       - lambda: ctd::set_cool_setpoint_f(x);
@@ -657,6 +673,20 @@ text_sensor:
     name: "Indoor unit type"
     update_interval: 60s
     lambda: return cn::monitor().indoor_type;
+  - platform: template
+    name: "Indoor unit model number"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().indoor_model_number;
+      if (s.empty()) return {};
+      return s;
+  - platform: template
+    name: "Indoor unit serial number"
+    update_interval: 60s
+    lambda: |-
+      auto &s = cn::monitor().indoor_serial_number;
+      if (s.empty()) return {};
+      return s;
   # Appears when the thermostat's dealer menu queries identification (0x8E).
   - platform: template
     name: "Indoor unit identification"

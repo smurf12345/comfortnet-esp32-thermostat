@@ -476,6 +476,8 @@ static void test_monitor_hint() {
   id.insert(id.end(), 17, 0);
   ident.on_frame(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x8E, 0x20, id, 7000000));
   CHECK(ident.indoor_ident == "S9241F2001~PCBKF202 fw 1.07 serial 1628J32382");
+  CHECK(ident.indoor_model_number == "S9241F2001~PCBKF202" &&
+        ident.indoor_serial_number == "1628J32382");
 
   cn::Monitor standard_ident;
   std::vector<uint8_t> standard_id = {0x14, 0x00, 0x10, 0x00};
@@ -490,6 +492,8 @@ static void test_monitor_hint() {
   standard_ident.on_frame(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x8E, 0x20,
                              standard_id, 8000000));
   CHECK(standard_ident.indoor_ident == "Goodman MODEL serial SN123 CONTROL");
+  CHECK(standard_ident.indoor_model_number == "MODEL" &&
+        standard_ident.indoor_serial_number == "SN123");
   printf("monitor hint ok\n");
 }
 

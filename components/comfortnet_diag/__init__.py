@@ -15,9 +15,10 @@ Usage in yaml:
       tx_pin: GPIO6
       rx_pin: GPIO5
 
-This pulls comfortnet_diag.h (and comfortnet_monitor.h) into the build;
-everything else is wired up from yaml lambdas via the ctd:: helpers. Use
-ctd::start() INSTEAD of cn::start() - the node owns the UART.
+This pulls comfortnet_diag.h (and comfortnet_monitor.h) into the build. Its
+number platform provides feedback-backed setpoint controls; other controls are
+wired from yaml lambdas via the ctd:: helpers. Use ctd::start() INSTEAD of
+cn::start() - the node owns the UART.
 """
 
 import esphome.codegen as cg
