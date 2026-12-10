@@ -3,20 +3,22 @@
 # Everything the receive-only sniffer does (same sensors, same names), plus an
 # optional bus node that joins the network NEXT TO your real thermostat as a
 # "Diagnostic Device" (ClimateTalk node type 0x1E) and asks the thermostat for
-# its status on a timer. Humidity and setpoints decode; room-temperature bytes
-# are logged raw until their scale is confirmed against the thermostat display.
+# status plus its display-scale configuration. Humidity and setpoints decode;
+# room-temperature bytes are logged raw until their encoding is confirmed.
+# Four thermostat setting commands are available behind a separate, default-OFF
+# write switch; humidity setpoint writes remain unavailable pending verification.
 #
-# UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on,
-# and only harmless frames:
+# UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on:
 #   * "Bus node: join network" OFF (the default)  -> completely silent; it
 #     behaves exactly like the sniffer.
 #   * ON -> answers the furnace's discovery, takes the address it is given
 #     (never the thermostat's), ACKs the polls it then receives.
-#   * "Bus node: poll thermostat status" ON -> additionally sends one empty
-#     "get status" request per interval.
-# It cannot send control messages: there is no code for them, and an allow-list
-# in comfortnet_diag.h refuses everything but ACKs, join replies and empty
-# "get" requests. Your thermostat keeps running the equipment.
+#   * "Bus node: poll thermostat status" ON -> additionally sends status/config
+#     read requests per interval.
+#   * "Thermostat: allow setting writes" ON -> allows only heat/cool setpoints,
+#     Off/Cool/Auto/Heat mode, and Auto/On fan commands. Keep this OFF unless
+#     you are deliberately testing a setting change. Equipment-demand commands
+#     and humidification setpoint writes are not available.
 #
 # READ docs/DIAGNODE.md BEFORE TURNING THE SWITCHES ON - it has the staged
 # bring-up, what to look for in the log, and how to back out.
@@ -38,7 +40,7 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
-  comment: ClimateTalk monitor + read-only diagnostic bus node (AtomS3 + RS-485 base)
+  comment: ClimateTalk monitor + opt-in diagnostic bus node (AtomS3 + RS-485 base)
   on_boot:
     - priority: 600
       then:
@@ -100,6 +102,7 @@ interval:
       - lambda: |-
           ctd::set_enabled(id(node_join).state);
           ctd::set_requests_enabled(id(node_poll).state);
+          ctd::set_controls_enabled(id(control_writes).state);
           ctd::set_poll_interval_s(id(poll_interval).state);
           auto t = id(ha_time).now();
           ctd::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"),
@@ -115,8 +118,9 @@ switch:
     icon: mdi:lan-connect
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
-  # ON = ask the thermostat for its status every "poll interval" seconds
-  # (needs the join switch ON). After 3 unanswered requests in a row the node
+  # ON = read the thermostat's configuration and ask for status every
+  # "poll interval" seconds (needs the join switch ON). Configuration is
+  # refreshed every 10 minutes. After 3 unanswered requests in a row the node
   # stops asking for 10 minutes; OFF then ON clears that pause.
   - platform: template
     id: node_poll
@@ -124,6 +128,14 @@ switch:
     icon: mdi:thermometer-check
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+  # ALWAYS_OFF prevents an interrupted test or reboot from silently restoring
+  # the ability to send thermostat setting changes.
+  - platform: template
+    id: control_writes
+    name: "Thermostat: allow setting writes"
+    icon: mdi:thermostat
+    optimistic: true
+    restore_mode: ALWAYS_OFF
   # ON: log every frame (polls and ACKs too). OFF: log only data frames;
   # all timing statistics are still measured either way.
   - platform: template
@@ -146,6 +158,64 @@ number:
     initial_value: 60
     optimistic: true
     restore_value: true
+  - platform: template
+    id: heat_setpoint_write
+    name: "Thermostat: heat setpoint command"
+    icon: mdi:fire
+    unit_of_measurement: "°F"
+    mode: box
+    min_value: 50
+    max_value: 90
+    step: 1
+    initial_value: 68
+    optimistic: true
+    set_action:
+      - lambda: ctd::set_heat_setpoint_f(x);
+  - platform: template
+    id: cool_setpoint_write
+    name: "Thermostat: cool setpoint command"
+    icon: mdi:snowflake
+    unit_of_measurement: "°F"
+    mode: box
+    min_value: 60
+    max_value: 90
+    step: 1
+    initial_value: 73
+    optimistic: true
+    set_action:
+      - lambda: ctd::set_cool_setpoint_f(x);
+
+select:
+  - platform: template
+    id: system_mode_write
+    name: "Thermostat: system mode command"
+    icon: mdi:hvac
+    optimistic: true
+    initial_option: "Off"
+    options:
+      - "Off"
+      - "Cool"
+      - "Auto"
+      - "Heat"
+    set_action:
+      - lambda: |-
+          if (x == "Off") ctd::set_system_mode(0);
+          else if (x == "Cool") ctd::set_system_mode(1);
+          else if (x == "Auto") ctd::set_system_mode(2);
+          else if (x == "Heat") ctd::set_system_mode(3);
+  - platform: template
+    id: fan_mode_write
+    name: "Thermostat: fan mode command"
+    icon: mdi:fan
+    optimistic: true
+    initial_option: "Auto"
+    options:
+      - "Auto"
+      - "On"
+    set_action:
+      - lambda: |-
+          if (x == "Auto") ctd::set_fan_mode(0);
+          else if (x == "On") ctd::set_fan_mode(1);
 
 # Type what you are about to do (e.g. "dehum setpoint 40%") and it is
 # written into the log with the time, so tests line up with the bus data.
@@ -211,18 +281,19 @@ sensor:
     update_interval: 30s
     lambda: return ctd::reply_time_ms();
   - platform: template
-    name: "Thermostat status requests answered"
+    name: "Thermostat read requests answered"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 30s
     lambda: return ctd::requests_answered();
   - platform: template
-    name: "Thermostat status requests failed"
+    name: "Thermostat read requests failed"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 30s
     lambda: return ctd::requests_failed();
-  # Seconds since the thermostat last answered one of our status requests.
+  # Seconds since the thermostat last answered a status request (config reads
+  # do not reset this age).
   - platform: template
     name: "Thermostat status age"
     unit_of_measurement: s
@@ -456,6 +527,16 @@ sensor:
       if (std::isnan(v)) return {};
       return v;
   - platform: template
+    name: "Thermostat display temperature (raw)"
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_value(cn::monitor().stat_display_temp_raw, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
+      if (std::isnan(v)) return {};
+      return v;
+  - platform: template
     name: "Room humidity (via stat)"
     unit_of_measurement: "%"
     device_class: humidity
@@ -564,6 +645,10 @@ text_sensor:
     name: "Thermostat call"
     update_interval: 5s
     lambda: return cn::monitor().stat_mode;
+  - platform: template
+    name: "Thermostat display scale"
+    update_interval: 60s
+    lambda: return cn::monitor().stat_temp_scale;
   - platform: template
     name: "Blower fan mode"
     update_interval: 15s

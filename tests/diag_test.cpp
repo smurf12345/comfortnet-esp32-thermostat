@@ -61,12 +61,12 @@ struct Bus {
       Out o;
       if (nd.take_tx(now, false, o)) {
         nd.tx_started(o, now);
-        // Everything that leaves must be on the allow-list, be a frame the bus
-        // decoder accepts, carry our node type and never be a control message.
-        CHECK(ctd::allowed_out(o));
+        // Everything that leaves must be on the allow-list and accepted by the
+        // bus decoder. Settings require the explicit test gate.
+        CHECK(ctd::allowed_out(o, nd.controls_enabled.load()));
         CHECK(cn::checksum_ok(o.d, o.len));
         CHECK(o.d[6] == ctd::NODE_TYPE);
-        CHECK((o.d[7] & 0x7F) != 0x03);
+        if (o.d[7] == 0x03) CHECK(nd.controls_enabled.load());
         int frames = 0;
         for (uint16_t k = 0; k < o.len; ++k) dec.feed(o.d[k], now + k * 1042, [&](const Frame &) { ++frames; });
         CHECK(frames == 1);
@@ -130,7 +130,8 @@ static void test_allow_list() {
     allowed += a;
   }
   CHECK(allowed == 9);
-  // The thermostat's control frames (heat, cool, fan, backup heat, dehumidify) are all refused.
+  // Equipment-demand commands and setting commands are refused unless the exact
+  // thermostat-setting allow-list and the separate write gate both match.
   static const uint8_t cmds[5][3] = {{0x64, 0x01, 0x64}, {0x65, 0x01, 0x65}, {0x66, 0x01, 0x66}, {0x67, 0x01, 0x67},
                                      {0x62, 0x02, 0x05}};
   for (const auto &c : cmds)
@@ -139,6 +140,47 @@ static void test_allow_list() {
       Out o; ctd::build(o, 0xFF, 3, 2, c[1], c[2], 0, 0x03, 0x20, q, c[0] == 0x66 ? 5 : 4, "ctl");
       CHECK(!ctd::allowed_out(o));
     }
+  const auto setting = [](uint8_t dst, uint8_t src_type, uint8_t b3, uint8_t b4, uint8_t b5,
+                          uint8_t command, uint8_t reserved, uint8_t value, uint8_t length = 4) {
+    const uint8_t p[4] = {command, reserved, 0x00, value};
+    Out frame;
+    ctd::build(frame, dst, 3, 2, b3, b4, b5, 0x03, 0x20, p, length, "setting");
+    frame.d[6] = src_type;
+    unsigned a = 0xAA, b = 0;
+    for (size_t i = 0; i < 10u + length; ++i) { a = (a + frame.d[i]) % 255u; b = (b + a) % 255u; }
+    const unsigned a1 = (255u - b) % 255u;
+    const unsigned x = (a1 + 255u - a) % 255u, y = (255u - a1) % 255u;
+    frame.d[10 + length] = uint8_t(x ? x : 255); frame.d[11 + length] = uint8_t(y ? y : 255);
+    return frame;
+  };
+  Out setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                            ctd::CTL_HEAT_SETPOINT, 0, 68);
+  CHECK(!ctd::allowed_out(setting_out));
+  CHECK(ctd::allowed_out(setting_out, true));
+  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                        ctd::CTL_COOL_SETPOINT, 0, 60);
+  CHECK(ctd::allowed_out(setting_out, true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                  ctd::CTL_COOL_SETPOINT, 0, 59), true));
+  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                        ctd::CTL_SYSTEM_MODE, 0, 3);
+  CHECK(ctd::allowed_out(setting_out, true));
+  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                        ctd::CTL_FAN_MODE, 0, 1);
+  CHECK(ctd::allowed_out(setting_out, true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x5E, 0, 40), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x64, 0, 60), true));
+  CHECK(!ctd::allowed_out(setting(0xFF, ctd::NODE_TYPE, 0, 0, 0, ctd::CTL_HEAT_SETPOINT, 0, 68), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 1, 0x01, 0,
+                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, 0x01, 0, 0, 0,
+                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                 ctd::CTL_FAN_MODE, 0, 2), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                 ctd::CTL_HEAT_SETPOINT, 0, 49), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                 ctd::CTL_COOL_SETPOINT, 0, 91), true));
   // "Get" requests must be empty and go to the coordinator.
   const uint8_t q[1] = {0x00};
   Out o; ctd::build(o, 0xFF, 3, 2, 2, 1, 0, 0x02, 0x20, q, 1, "t"); CHECK(!ctd::allowed_out(o));
@@ -234,27 +276,79 @@ static void test_join_and_poll() {
   printf("join and poll ok\n");
 }
 
-// One status request cycle. relay: the coordinator passes the thermostat's answer on to us.
+static void test_thermostat_settings() {
+  Bus b;
+  b.nd.enabled = true;
+  CHECK(!b.nd.set_heat_setpoint(68));  // not joined, even before the write gate is enabled
+  CHECK(b.join(0x03) == 0x03);
+  CHECK(!b.nd.set_heat_setpoint(68));  // the joined node still rejects writes while the gate is OFF
+  b.nd.set_controls_enabled(true);
+  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_CELSIUS);
+  CHECK(!b.nd.set_heat_setpoint(68));
+  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
+
+  const auto send_setting = [&](uint8_t command, uint8_t value) {
+    CHECK(b.nd.outbox_size() == 0);
+    bool queued = false;
+    if (command == ctd::CTL_HEAT_SETPOINT) queued = b.nd.set_heat_setpoint(value);
+    else if (command == ctd::CTL_COOL_SETPOINT) queued = b.nd.set_cool_setpoint(value);
+    else if (command == ctd::CTL_SYSTEM_MODE) queued = b.nd.set_system_mode(value);
+    else if (command == ctd::CTL_FAN_MODE) queued = b.nd.set_fan_mode(value);
+    CHECK(queued);
+    b.poll(0x03); b.run(300);  // ACK the poll; setting waits in the node's response queue
+    b.poll(0x03); b.run(300);  // coordinator polls again; the setting is sent
+    const Out &out = b.last();
+    const uint8_t expected[14] = {ctd::THERMOSTAT_ADDR, 0x03, 0x02, 0, 0, 0, ctd::NODE_TYPE,
+                                  0x03, 0x20, 0x04, command, 0, 0, value};
+    CHECK(out.len == 16 && memcmp(out.d, expected, sizeof(expected)) == 0);
+    CHECK(ctd::allowed_out(out, true) && b.nd.st.controls_sent > 0);
+    std::vector<uint8_t> reply = {command, 0, 0, value};
+    b.rx(mk(0x03, ctd::THERMOSTAT_ADDR, 0x02, 0, 0, 0, ctd::STAT_TYPE, 0x83, 0x20,
+            reply, b.now));
+    b.run(300);
+    CHECK(b.nd.st.control_replies > 0 && b.nd.outbox_size() == 0);
+  };
+  send_setting(ctd::CTL_HEAT_SETPOINT, 68);
+  send_setting(ctd::CTL_COOL_SETPOINT, 73);
+  send_setting(ctd::CTL_SYSTEM_MODE, 3);
+  send_setting(ctd::CTL_FAN_MODE, 1);
+
+  b.nd.set_controls_enabled(false);
+  CHECK(!b.nd.set_fan_mode(0));
+  CHECK(b.nd.outbox_size() == 0);
+  printf("thermostat settings ok\n");
+}
+
+// One read-only request cycle. relay: the coordinator passes the thermostat's answer on to us.
 // overheard: the thermostat's own answer (01 -> FF) is seen on the bus.
-static void request_cycle(Bus &b, bool relay, bool overheard) {
+static void request_cycle(Bus &b, bool relay, bool overheard, uint8_t request_mt = 0x02) {
   const uint32_t sent0 = b.nd.st.requests_sent;
   for (int i = 0; i < 40 && b.nd.st.requests_sent == sent0; ++i) { b.poll(0x03); b.run(2000); }
   CHECK(b.nd.st.requests_sent == sent0 + 1);
-  if (!(b.last().d[7] == 0x02 && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
-  // FF <- 03, routed by node type to the thermostat: hdr 02 01 00, message 02, no payload.
+  if (!(b.last().d[7] == request_mt && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
+  // FF <- 03, routed by node type to the thermostat: hdr 02 01 00, get message, no payload.
   const Out &q = b.last();
-  static const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, 0x1E, 0x02, 0x20, 0x00};
+  const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, 0x1E, request_mt, 0x20, 0x00};
   CHECK(q.len == 12 && memcmp(q.d, want, 10) == 0);
   b.run(400);
-  b.coord_ack(0x03, 0x02, 0x01, 0x00, 0x02); b.run(300);
+  b.coord_ack(0x03, 0x02, 0x01, 0x00, request_mt); b.run(300);
   CHECK(b.nd.outbox_size() == 0);
-  std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
-  st[9] = 0x84; st[10] = 0x68; st[11] = 68; st[12] = 75; st[30] = 41;   // 70.5 F, heat 68, cool 75, 41 % RH
-  if (overheard) { b.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x01, 0x00, 0x01, 0x82, 0x20, st, b.now)); b.run(600); }
+  std::vector<uint8_t> reply;
+  if (request_mt == 0x01) {
+    reply.assign(33, 0);   // 2-byte config header + 31 MDI bytes
+    reply[0] = 0x00; reply[1] = 0x1F; reply[12] = 0x20;  // MDI d[10], Fahrenheit flag
+  } else {
+    reply.assign(31, 0);   // 2-byte status header + 29 MDI bytes
+    reply[0] = 0x00; reply[1] = 0x1F;
+    reply[9] = 0x40; reply[10] = 0x04; reply[11] = 68; reply[12] = 75; reply[30] = 41;
+    reply[14] = 0x13; reply[15] = 0x2D;  // 19:45; not a temperature field
+  }
+  const uint8_t reply_mt = uint8_t(request_mt | 0x80);
+  if (overheard) { b.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x01, 0x00, 0x01, reply_mt, 0x20, reply, b.now)); b.run(600); }
   if (relay) {
-    const size_t acks = b.count(0x82, 0xA0);
-    b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x01, 0x82, 0x20, st, b.now)); b.run(300);
-    CHECK(b.count(0x82, 0xA0) == acks + 1);   // we ACK the relayed answer
+    const size_t acks = b.count(reply_mt, 0xA0);
+    b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x01, reply_mt, 0x20, reply, b.now)); b.run(300);
+    CHECK(b.count(reply_mt, 0xA0) == acks + 1);   // we ACK the relayed answer
   }
 }
 
@@ -268,12 +362,14 @@ static void test_requests() {
   b.nd.drop(b.now, "test: start over at address 03"); b.run(100);
   CHECK(b.join(0x03) == 0x03);
 
-  request_cycle(b, true, false);
+  request_cycle(b, true, false, 0x01);  // one read-only thermostat config query first
   CHECK(b.nd.st.request_replies == 1 && b.nd.st.request_timeouts == 0);
+  request_cycle(b, true, false);
+  CHECK(b.nd.st.request_replies == 2 && b.nd.st.request_timeouts == 0);
   // The next one comes ~30 s later, not sooner.
   const int64_t t0 = b.now;
   request_cycle(b, true, true);
-  CHECK(b.nd.st.request_replies == 2 && b.now - t0 > 24000 * MS);
+  CHECK(b.nd.st.request_replies == 3 && b.now - t0 > 24000 * MS);
 
   // Answer visible on the bus but not relayed: counted as answered, no failure, no pause.
   for (int i = 0; i < 4; ++i) {
@@ -337,19 +433,31 @@ static void test_monitor_hint() {
   cn::Monitor m;
   m.self_addr = 0x03; m.self_req_type = 0x01;
   std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
-  st[9] = 0x84; st[10] = 0x68; st[11] = 68; st[12] = 75; st[30] = 41;
+  st[0] = 0x00; st[1] = 0x1F; st[9] = 0x40; st[10] = 0x04;
+  st[11] = 68; st[12] = 75; st[30] = 41;
   st[14] = 0x13; st[15] = 0x2D;
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
-  CHECK(std::isnan(m.stat_room_f) && m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
+  CHECK(std::isnan(m.stat_room_f) && m.stat_display_temp_raw == 0x4004 &&
+        m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
   CHECK(m.stat_status_us == 5000000);
   CHECK(m.stat_value(m.stat_rh, 45000000, true, 20000000) == 41);
   CHECK(std::isnan(m.stat_value(m.stat_rh, 45000001, true, 20000000)));
   CHECK(std::isnan(m.stat_value(m.stat_rh, 5000000, false, 20000000)));
+  CHECK(m.stat_value(m.stat_display_temp_raw, 45000000, true, 20000000) == 0x4004);
   CHECK(std::isnan(m.indoor_cfm) && m.indoor_type == "unknown");
   // Without the hint (plain sniffer) the same bytes from the furnace to the thermostat are furnace status.
   cn::Monitor s;
   s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, st, 5000000));
   CHECK(std::isnan(s.stat_room_f) && !std::isnan(s.indoor_cfm));
+
+  std::vector<uint8_t> cfg(13, 0);  // short config MDI through thermostat scale byte
+  cfg[0] = 0x00; cfg[1] = 0x0B; cfg[12] = 0x20;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20, cfg, 5500000));
+  CHECK(m.stat_temp_scale == "fahrenheit" &&
+        m.stat_temp_scale_id.load() == cn::TEMP_SCALE_FAHRENHEIT);
+  cfg[12] = 0x00;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20, cfg, 5600000));
+  CHECK(m.stat_temp_scale == "celsius" && m.stat_temp_scale_id.load() == cn::TEMP_SCALE_CELSIUS);
 
   cn::Monitor roles;
   roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20,
@@ -389,6 +497,7 @@ int main() {
   test_captured_frames();
   test_silent_when_off();
   test_join_and_poll();
+  test_thermostat_settings();
   test_requests();
   test_join_backoff();
   test_monitor_hint();

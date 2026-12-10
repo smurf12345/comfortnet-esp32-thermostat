@@ -1,15 +1,16 @@
-# Diagnostic bus node: reading the thermostat without replacing it
+# Diagnostic bus node: reading and opt-in setting changes without replacing the thermostat
 
 `diagnode/goodman-diagnode-atoms3.yaml` is the sniffer plus an optional **bus node**. The node joins the
 ComfortNet network *next to* your real thermostat as a **Diagnostic Device** (ClimateTalk node type `1E`)
-and asks the thermostat for its status on a timer. That gives Home Assistant what a receive-only
-sniffer can never see on a thermostat + furnace bus, because nobody else asks for it:
+and asks the thermostat for its status on a timer. A separate, default-OFF write gate exposes a small
+set of thermostat setting commands. The node does not replace the real thermostat:
 
 - room humidity and heat/cool setpoints as the thermostat reports them;
 - raw room-temperature status bytes (the scale is not confirmed, so the numeric sensor stays
   unavailable until calibrated against the thermostat display).
 
-Your thermostat keeps running the equipment. The node only asks questions.
+Your thermostat keeps running the equipment. Polling is read-only; setting writes require their own
+explicit switch and are restricted to four allow-listed commands.
 
 > **Status: experimental.** The network layer is the one the thermostat firmware in this repo uses, and
 > it matches the join and poll traffic captured from a live Amana gas furnace byte for byte. What has
@@ -26,16 +27,33 @@ Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on t
 | ACK (class `A0`) | ~105 ms after a poll or a data frame addressed to it |
 | Node ID (`FB`), node list echo (`94`), `85`, shared-data echo (`FD`) | only as answers to the coordinator's questions |
 | Get status (`02`), empty payload, to the coordinator, routed to node type `01` | once per poll interval, only with the poll switch ON |
+| Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the four settings below |
 
-Nothing else. There is no control code in `components/comfortnet_diag/comfortnet_diag.h`, and its
-`allowed_out()` allow-list is checked again immediately before every transmission: a frame that is not
-an ACK, one of the replies above, or an empty "get" request addressed to the coordinator is dropped and
-logged as `BLOCKED`. Message type `03` (control: heat, cool, fan, dehumidify) can never leave.
+Every frame is checked against `allowed_out()` again immediately before transmission. For message `03`,
+the allow-list also requires the thermostat destination, this node's source type, the direct-send header,
+the exact four-byte command shape, and a valid value. Equipment demand commands and all other command
+IDs are refused. Humidification setpoint (`5E`) is intentionally unavailable because the upstream
+ClimateTalk class defines its ID but does not implement its value encoder.
+
+The exposed settings are:
+
+| Home Assistant control | ClimateTalk command | Allowed value |
+|---|---|---|
+| Heat setpoint | `01` | `50..90 °F`, whole degrees |
+| Cool setpoint | `02` | `60..90 °F`, whole degrees |
+| System mode | `05` | Off `00`, Cool `01`, Auto `02`, Heat `03` |
+| Fan mode | `07` | Auto `00`, On/manual `01` |
+
+Setpoint writes are rejected until the thermostat configuration confirms Fahrenheit. Commands are
+sent one at a time in response to a poll, and are not replayed after a rejoin or reboot. The response
+counter records thermostat `83` replies; a link ACK alone does not mean the requested setting took
+effect.
 
 More built-in manners:
 
-- **Silent by default.** Both switches are OFF after the first flash. With "join network" OFF the
-  firmware is the sniffer.
+- **Silent by default.** "Join network", polling, and setting writes are OFF after the first flash.
+  The setting-write switch is forced OFF after every reboot. With "join network" OFF the firmware is
+  the sniffer.
 - **Never the thermostat's address.** If the coordinator offers address `01`, the node refuses it.
 - **Never a thermostat.** The node type is fixed at compile time to `1E` (or `1D`, gateway); anything
   else fails to build. It only answers a discovery meant for any node (filter `00`) or for its own type,
@@ -54,7 +72,7 @@ stay. Installing the sniffer yaml again takes you back to a firmware that cannot
 After flashing, the log shows once:
 
 ```
-[diag] ComfortNet diagnostic node (type 1E) on UART2 TX=GPIO6 RX=GPIO5. Silent until switched on; read-only requests only.
+[diag] ComfortNet diagnostic node (type 1E) on UART2 TX=GPIO6 RX=GPIO5. Silent until switched on; thermostat setting writes require their separate switch.
 ```
 
 ## Staged bring-up
@@ -103,21 +121,27 @@ What else can happen here:
   this firmware has no answer for. It was acknowledged; note the message type and send the log.
 - The thermostat shows an error or drops off: **turn the switch OFF** (see "Backing out").
 
-### Stage 2: ask (turn on "Bus node: poll thermostat status")
+### Stage 2: read (turn on "Bus node: poll thermostat status")
 
-The first request goes out within a few seconds (not sooner than 15 s after joining). In the log:
+At least 15 seconds after joining, the node first reads the thermostat's display-scale configuration
+(`01` request / `81` reply), then requests status (`02` / `82`). Status repeats at the selected poll
+interval; configuration is refreshed every 10 minutes. Example log:
 
 ```
-[cn.frame] ... <<< FF:03:02:02:01:00:1E:02:20:00:64:A8     our request (shown here for address 03)
-[cn] THERMOSTAT STATUS: room raw (see debug) rh 41% setpoints heat 68 cool 75 ...
-[cn] THERMOSTAT STATUS raw p[8..15]=44:40:04:44:49:02:13:2D
+[cn.frame] ... <<< FF:03:02:02:01:00:1E:01:20:00:68:A5     configuration request (address 03)
+[cn] THERMOSTAT CONFIG: display scale fahrenheit
+[cn.frame] ... <<< FF:03:02:02:01:00:1E:02:20:00:64:A8     status request
+[cn] THERMOSTAT STATUS: display raw 0x4004 (fahrenheit) rh 41% setpoints heat 68 cool 75 ...
+[cn] THERMOSTAT STATUS raw p[8..15]=44:40:04:44:49:02:13:2D display MDI[7..8]=40:04 time MDI[12..13]=13:2D
 ```
 
-The humidity and setpoint **(via stat)** sensors fill in. Room temperature remains unavailable until
-the raw field's scale is confirmed against the thermostat display; the monitor does not assume the
-outdoor-sensor encoding. Values expire after two poll intervals and clear immediately when status
-polling is switched off. **Thermostat status requests answered** counts up, **Thermostat status age**
-stays below the poll interval.
+The humidity and setpoint **(via stat)** sensors fill in. The selected display scale and raw display
+word are exposed separately; room temperature remains unavailable until its encoding is confirmed
+against the thermostat display. In this example `p[14..15]` (`13:2D`) is 19:45, not temperature.
+Values expire after two poll intervals and clear immediately when polling is switched off.
+Configuration is read at the beginning of polling and every 10 minutes; **Thermostat read requests
+answered** counts both status and configuration replies, while **Thermostat status age** tracks only
+status replies.
 
 Three outcomes are possible, and the node tells them apart:
 
@@ -132,11 +156,23 @@ Three outcomes are possible, and the node tells them apart:
 
 Once it works, set **Bus node: poll interval** to taste (15 to 600 s, default 60).
 
+### Stage 3: setting writes (optional; test one change at a time)
+
+Keep the thermostat nearby and the logs open. First verify the displayed scale is `fahrenheit`,
+the node is joined, and a normal status poll is being answered. Turn on **Thermostat: allow setting
+writes**, then change exactly one setting and confirm both the `03` frame and the thermostat's `83`
+reply. Check the physical thermostat display before testing another command. The write switch is
+forced OFF on reboot; turn it OFF immediately if the thermostat does not show the expected setting.
+
+Do not use the write switch for equipment demands. Do not expect humidification setpoint control yet:
+that command remains blocked pending confirmation of its payload encoding.
+
 ## Backing out
 
 In order of preference:
 
-1. **"Bus node: join network" OFF.** The node stops transmitting immediately. To the furnace that
+1. **"Thermostat: allow setting writes" OFF**, then **"Bus node: join network" OFF.** The node stops
+   transmitting immediately. To the furnace that
    looks like a device that was unplugged: its polls to that address go unanswered, which it
    already lives with for every unused address it probes.
 2. **Unplug the AtomS3** (or pull the RS-485 base's A/B wires). Same effect.
@@ -155,16 +191,19 @@ was switched OFF stays OFF.
 |---|---|
 | switch **Bus node: join network** | OFF = silent. ON = join and answer polls |
 | switch **Bus node: poll thermostat status** | ON = send the status request every interval |
+| switch **Thermostat: allow setting writes** | default OFF (including after reboot); gates four thermostat settings |
 | number **Bus node: poll interval** | seconds between status requests (15 to 600) |
+| numbers/selects **Thermostat: … command** | heat/cool setpoints, system mode, and fan mode |
 | button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
 | button **Bus node: log summary** | one log line with all node counters |
 | text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |
 | binary sensor **Bus node joined** | has an address and is being polled |
 | sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |
-| sensors **Thermostat status requests answered / failed**, **Thermostat status age** | health of the polling |
+| sensors **Thermostat read requests answered / failed**, **Thermostat status age** | health of the polling |
+| sensor **Thermostat display temperature (raw)** and text sensor **Thermostat display scale** | raw MDI word and selected Fahrenheit/Celsius setting; not a calibrated room-temperature value |
 
 ## Testing without a furnace
 
 `tests/diag_test.cpp` plays the coordinator against the node logic on a PC, using frames captured from
-the live bus: join, refusal of address `01`, poll timing, the status request, timeouts and pauses, and
-the allow-list. Run it with `sh tests/run_tests.sh` (needs `g++`).
+the live bus: join, refusal of address `01`, poll timing, status requests, timeouts/pauses, exact setting
+frames, the default-off gate, and allow-list rejection cases. Run it with `sh tests/run_tests.sh` (needs `g++`).

@@ -22,6 +22,7 @@
 // NO TRANSMIT: the UART driver is installed with no TX pin, a zero-size TX
 // buffer, and nothing in this file ever calls uart_write_bytes().
 #include <cctype>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,10 @@
 #endif
 
 namespace cn {
+
+constexpr uint8_t TEMP_SCALE_UNKNOWN = 0;
+constexpr uint8_t TEMP_SCALE_CELSIUS = 1;
+constexpr uint8_t TEMP_SCALE_FAHRENHEIT = 2;
 
 static const char *const TAG = "cn";        // events, summaries
 static const char *const TAGF = "cn.frame";  // raw frames
@@ -210,11 +215,13 @@ class Monitor {
   float indoor_max_cfm = NAN;            // config d[7..8] (big endian)
   std::string fault_history;             // 0x86 reply, null-separated ASCII entries
   float motor_rpm = NAN, motor_cfm = NAN;  // 0x1E DMA motor status reply
-  // Thermostat status (0x82 originating from node type 0x01). Nothing on a
-  // stat+furnace bus requests this today; populated if a gateway/diagnostic
-  // node (or our future bus-node firmware) polls the thermostat.
-  float stat_room_f = NAN, stat_rh = NAN;
+  // Thermostat status (0x82) and configuration (0x81), requested by the
+  // diagnostic node. The display-temperature encoding is retained raw until
+  // its scale is verified against the CTK02.
+  float stat_room_f = NAN, stat_display_temp_raw = NAN, stat_rh = NAN;
   float stat_heat_sp = NAN, stat_cool_sp = NAN;
+  std::string stat_temp_scale = "unknown";
+  std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
@@ -367,7 +374,8 @@ class Monitor {
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
     const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (nt == 0x02 || nt == 0x05)) ||
                          (mt == 0x82 && (nt == 0x01 || nt == 0x02 || nt == 0x03 || nt == 0x05)) ||
-                         (mt == 0x81 && nt == 0x02) || mt == 0x8E || mt == 0x86 || mt == 0x1E;
+                         (mt == 0x81 && (nt == 0x01 || nt == 0x02)) ||
+                         mt == 0x8E || mt == 0x86 || mt == 0x1E;
     if (!decoded) track_change(src, dst, f.d[6], mt, p, plen);
   }
 
@@ -471,8 +479,13 @@ class Monitor {
   static float pct(uint8_t v) { return v / 2.0f; }  // 0-200 = 0-100 %, 0.5 % steps
 
   void describe_control(uint8_t src, uint8_t dst, uint8_t mt, const uint8_t *p, uint8_t plen) {
+    if (plen == 0) return;
     const char *what;
     switch (p[0]) {
+      case 0x01: what = "HEAT SETPOINT"; break;
+      case 0x02: what = "COOL SETPOINT"; break;
+      case 0x05: what = "SYSTEM MODE"; break;
+      case 0x07: what = "FAN KEY"; break;
       case 0x62: what = "DEHUMIDIFY"; break;
       case 0x63: what = "HUMIDIFY"; break;
       case 0x64: what = "HEAT"; break;
@@ -484,6 +497,27 @@ class Monitor {
       default: what = "control"; break;
     }
     char hx[64]; to_hex(p, plen < 16 ? plen : 16, hx, sizeof(hx));
+    const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x07;
+    if (setting) {
+      char detail[96] = "payload incomplete";
+      if (plen >= 4) {
+        if (p[0] == 0x01 || p[0] == 0x02) {
+          snprintf(detail, sizeof(detail), "value=%u", unsigned(p[3]));
+        } else if (p[0] == 0x05) {
+          static const char *const modes[] = {"off", "cool", "auto", "heat"};
+          snprintf(detail, sizeof(detail), "mode=%s (%u)",
+                   p[3] < sizeof(modes) / sizeof(modes[0]) ? modes[p[3]] : "unsupported", unsigned(p[3]));
+        } else {
+          snprintf(detail, sizeof(detail), "mode=%s (%u)",
+                   p[3] == 0 ? "auto" : p[3] == 1 ? "manual/on" : "unsupported", unsigned(p[3]));
+        }
+      }
+      ESP_LOGI(TAG, "[%s] %s%s %s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(),
+               (mt & 0x80) ? "reply: " : "", what, detail,
+               src, node_name(src), dst, node_name(dst), hx);
+      return;
+    }
+    if (plen < 4) return;
     char rf[16]; refresh_str(p[2], rf, sizeof(rf));
     const bool reply = mt & 0x80;
     char detail[96];
@@ -606,26 +640,37 @@ class Monitor {
       if (!d[0] && !d[1]) hp_fault_logged_ = false;
     } else if (nt == 0x01 && n >= 11) {  // thermostat (only if something polls the stat)
       if (plen > 15)
-        ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw p[8..15]=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
-                 wall.c_str(), p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+        ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw p[8..15]=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X "
+                 "display MDI[7..8]=%02X:%02X time MDI[12..13]=%02X:%02X",
+                 wall.c_str(), p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
+                 d[7], d[8], d[12], d[13]);
+      stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
       if (n >= 29) stat_rh = d[28];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: room raw (see debug) rh %.0f%% setpoints heat %.0f cool %.0f (working %u) "
-               "op=%u | faults %02X/%02X",
-               stat_rh, stat_heat_sp, stat_cool_sp, d[6], d[2], d[0], d[1]);
+               "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% setpoints heat %.0f cool %.0f "
+               "(working %u) op=%u | faults %02X/%02X",
+               unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh, stat_heat_sp,
+               stat_cool_sp, d[6], d[2], d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
     }
   }
 
-  // 0x81 configuration replies; gas furnace layout per kdschlosser/ClimateTalk
-  // furnace MDI: d[0] fan-speeds/inducer-stages nibbles, d[1] heat/cool stage
-  // nibbles (0x0F = variable), d[2] fuel/ignition/operation bits, d[4] BTU/1000,
-  // d[6] blower size, d[7..8] blower max CFM (big endian).
+  // 0x81 configuration replies; thermostat MDI scale is bit 5 of d[10]
+  // (kdschlosser/ClimateTalk ThermostatMDI.scale). Furnace fields are also
+  // decoded for the coordinator's gas-furnace node.
   void decode_config(uint8_t nt, const uint8_t *p, uint8_t plen) {
-    if (nt != 0x02 || plen < 4 || p[0] != 0x00) return;
+    if (plen < 4 || p[0] != 0x00) return;
     const uint8_t *d = p + 2;
+    if (nt == 0x01) {
+      if (uint8_t(plen - 2) <= 10) return;
+      stat_temp_scale = (d[10] & 0x20) ? "fahrenheit" : "celsius";
+    stat_temp_scale_id.store((d[10] & 0x20) ? TEMP_SCALE_FAHRENHEIT : TEMP_SCALE_CELSIUS);
+      ESP_LOGI(TAG, "[%s] THERMOSTAT CONFIG: display scale %s", wall.c_str(), stat_temp_scale.c_str());
+      return;
+    }
+    if (nt != 0x02) return;
     if (uint8_t(plen - 2) < 9) return;
     indoor_heat_stages = d[1] >> 4; indoor_cool_stages = d[1] & 0x0F;
     indoor_btu = d[4] * 1000.0f;

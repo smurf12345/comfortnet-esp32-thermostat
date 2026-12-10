@@ -76,18 +76,60 @@ network-layer frames carry node type `A5`, "network coordinator"):
   asks the furnace for status with `FF:01:02:02:02:00:01:02:20:00:03:28`.
 
 `components/comfortnet_diag` uses this to join as node type `1E` (Diagnostic Device; `1D` is Gateway)
-and ask the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`. The thermostat's status
-reply (`82`, node type `01`) carries working setpoint at MDI offset 6, display temperature at offsets
-7–8, heat/cool setpoints at offsets 9/10, and room humidity at offset 28, after the 2-byte reply
-header. The ClimateTalk Python MDI exposes the display-temperature slot, but its conversion does not
-establish a reliable scale for this thermostat's captured bytes. The monitor therefore logs payload
-bytes 8–15 without assigning a temperature interpretation and leaves the Fahrenheit sensor
-unavailable until the scale is calibrated. See [DIAGNODE.md](DIAGNODE.md) for the status of this on
-real equipment.
+asks the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`, and reads its configuration
+with message type `01` on the same route. The thermostat's status reply (`82`, node type `01`) carries
+working setpoint at MDI offset 6, display temperature at offsets 7–8, heat/cool setpoints at offsets
+9/10, clock hour/minute at offsets 12/13, and room humidity at offset 28, after the 2-byte reply
+header. Thus, for the captured `00 1F ...` payload, raw bytes `p[9..10]` are the display-temperature
+candidate; `p[14..15]` are clock hour/minute, not temperature.
 
-## Control commands (message type `03`)
+The thermostat configuration reply (`81`) reports the display unit in bit 5 of MDI byte 10
+(`1` = Fahrenheit, `0` = Celsius), matching `ThermostatMDI.scale` in
+[kdschlosser/ClimateTalk](https://github.com/kdschlosser/ClimateTalk/blob/master/climatetalk/mdi/thermostat.py).
+The diagnostic node reads this once when polling starts and refreshes it every 10 minutes. The
+unit-selection bit does not by itself establish the numeric encoding of the two status bytes. The
+Python MDI exposes `display_temp`, but its conversion has not been verified against this thermostat's
+capture; the monitor therefore exposes the raw word, logs nearby fields, and leaves the Fahrenheit
+sensor unavailable until calibrated. See [DIAGNODE.md](DIAGNODE.md) for the on-equipment example.
 
-Payload: `<command> 00 <refresh> <demand> [extra]`
+## Message type `03`: thermostat settings and equipment demands
+
+The payload layout depends on the command family. Thermostat setting commands (`01`, `02`, `05`,
+`07`, etc.) are not equipment-demand commands (`62`–`69`); do not apply the demand refresh-byte
+interpretation to setting commands.
+
+### Thermostat settings
+
+The upstream `kdschlosser/ClimateTalk` code defines these command IDs and the encoders for heat/cool
+setpoints, system switch, and fan-key selection in
+[commands.py](https://github.com/kdschlosser/ClimateTalk/blob/master/climatetalk/commands.py). Its
+`ThermostatMDI` sends setting packets to the thermostat address. The diagnostic node implements only
+these four commands, with a separate write-enable switch that is OFF by default:
+
+| Payload command | Meaning | Data byte |
+|---|---|---|
+| `01 00` | Heat setpoint | Fahrenheit degree, whole number |
+| `02 00` | Cool setpoint | Fahrenheit degree, whole number |
+| `05 00` | System switch | Off `00`, Cool `01`, Auto `02`, Heat `03` |
+| `07 00` | Fan key selection | Auto `00`, On/manual `01` |
+
+For these encoders, payload bytes 0–1 are the little-endian command ID, byte 2 is reserved (`00`),
+and byte 3 is the setting value. Example: a 68 °F heat setpoint is
+`01 00 00 44`. The current firmware addresses thermostat `01` directly; the request frame has send
+method/parameters `00 00 00`, message type `03`, and four payload bytes. Setpoint commands are
+accepted only while the configuration poll has confirmed Fahrenheit. UI limits are 50–90 °F for heat
+and 60–90 °F for cool. System mode excludes backup/emergency heat.
+
+Example request with the diagnostic node at address `03`:
+`01 03 02 00 00 00 1E 03 20 04 01 00 00 44` (checksum omitted).
+
+The upstream repository defines humidification setpoint command `5E`, but its
+`HumidificationSetPointModify` class has no value encoder. The diagnostic node therefore does not
+send `5E`; that command remains blocked until its payload is confirmed.
+
+### Equipment demands
+
+Demand payload: `<command> 00 <refresh> <demand> [extra]`
 
 | Command | Meaning |
 |---|---|
@@ -118,6 +160,9 @@ Examples:
 67 00 60 3C        emergency heat 30 %   (the strips on this system are a single ~10 kW step either way)
 62 00 60 C8        dehumidify 100 %
 ```
+
+These are thermostat-to-equipment demands and are not enabled by the diagnostic node's setting-write
+switch.
 
 ## Dehumidify
 
