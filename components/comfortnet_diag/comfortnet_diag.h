@@ -544,10 +544,15 @@ class Node {
       ev('W', "thermostat setting %02X rejected: bus node is not joined", command);
       return false;
     }
+    const uint8_t temp_scale = cn::monitor().stat_temp_scale_id.load();
     if ((command == CTL_HEAT_SETPOINT || command == CTL_COOL_SETPOINT) &&
-        cn::monitor().stat_temp_scale_id.load() != cn::TEMP_SCALE_FAHRENHEIT) {
-      ev('W', "thermostat setting %02X rejected: Fahrenheit display scale is not confirmed", command);
+        temp_scale == cn::TEMP_SCALE_CELSIUS) {
+      ev('W', "thermostat setting %02X rejected: thermostat reports Celsius", command);
       return false;
+    }
+    if ((command == CTL_HEAT_SETPOINT || command == CTL_COOL_SETPOINT) &&
+        temp_scale == cn::TEMP_SCALE_UNKNOWN) {
+      ev('W', "thermostat setting %02X using Fahrenheit assumption: display scale is unknown", command);
     }
     if (!thermostat_setting_value_allowed(command, value)) {
       ev('W', "thermostat setting %02X rejected: value %u is outside the allow-list", command, value);
@@ -894,19 +899,11 @@ inline bool set_heat_setpoint_f(float value) {
     ESP_LOGW(TAG, "heat setpoint rejected: expected a whole Fahrenheit degree from 50 to 90");
     return false;
   }
-  if (cn::monitor().stat_temp_scale_id.load() != cn::TEMP_SCALE_FAHRENHEIT) {
-    ESP_LOGW(TAG, "heat setpoint rejected: thermostat Fahrenheit scale is not confirmed");
-    return false;
-  }
   return node().set_heat_setpoint(uint8_t(std::lround(value)));
 }
 inline bool set_cool_setpoint_f(float value) {
   if (!std::isfinite(value) || value < 60 || value > 90 || std::fabs(value - std::round(value)) > 0.01f) {
     ESP_LOGW(TAG, "cool setpoint rejected: expected a whole Fahrenheit degree from 60 to 90");
-    return false;
-  }
-  if (cn::monitor().stat_temp_scale_id.load() != cn::TEMP_SCALE_FAHRENHEIT) {
-    ESP_LOGW(TAG, "cool setpoint rejected: thermostat Fahrenheit scale is not confirmed");
     return false;
   }
   return node().set_cool_setpoint(uint8_t(std::lround(value)));

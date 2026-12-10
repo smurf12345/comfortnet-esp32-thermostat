@@ -286,8 +286,6 @@ static void test_thermostat_settings() {
   b.nd.set_controls_enabled(true);
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_CELSIUS);
   CHECK(!b.nd.set_heat_setpoint(68));
-  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_UNKNOWN);
-  CHECK(!b.nd.set_heat_setpoint(68));
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
 
   const auto send_setting = [&](uint8_t command, uint8_t value) {
@@ -311,7 +309,9 @@ static void test_thermostat_settings() {
     b.run(300);
     CHECK(b.nd.st.control_replies > 0 && b.nd.outbox_size() == 0);
   };
+  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_UNKNOWN);
   send_setting(ctd::CTL_HEAT_SETPOINT, 68);
+  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
   send_setting(ctd::CTL_COOL_SETPOINT, 73);
   send_setting(ctd::CTL_SYSTEM_MODE, 3);
   send_setting(ctd::CTL_FAN_MODE, 1);

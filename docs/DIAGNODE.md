@@ -48,17 +48,18 @@ The heat and cool setpoint controls start without a value. A fresh thermostat
 status report populates them with the current setpoints; Home Assistant changes
 are shown optimistically and reconciled against the next status report.
 Reported values within the Fahrenheit control ranges populate the entities even
-if the thermostat's configuration reply omits its scale byte. This readback does
-not remove the Fahrenheit-confirmation guard on writes.
+if the thermostat's configuration reply omits its scale byte. If the scale is
+unknown, setpoint writes proceed as Fahrenheit only when the write gate is ON,
+and log that assumption; a confirmed Celsius scale still blocks them.
 The same status report updates the system-mode and fan-mode controls. Auto heat
 and auto cool are represented as `Auto`; backup heat and occupied-on fan status
 are displayed as read-only options because those values are outside the write
 allow-list.
 
-Setpoint writes are rejected until the thermostat configuration confirms Fahrenheit. Commands are
-sent one at a time in response to a poll, and are not replayed after a rejoin or reboot. The response
-counter records thermostat `83` replies; a link ACK alone does not mean the requested setting took
-effect.
+Setpoint writes are rejected if the thermostat reports Celsius. When its scale is unknown, the
+operator's Fahrenheit assumption is used only after enabling the write gate. Commands are sent one
+at a time in response to a poll, and are not replayed after a rejoin or reboot. The response counter
+records thermostat `83` replies; a link ACK alone does not mean the requested setting took effect.
 
 More built-in manners:
 
