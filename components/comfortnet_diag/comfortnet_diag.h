@@ -229,7 +229,7 @@ class Node {
     // Some coordinators acknowledge a direct thermostat command from the thermostat
     // rather than relaying the link ACK through the coordinator.
     if (state == State::ADDRESSED && (src == COORD || src == THERMOSTAT_ADDR) &&
-        dst == addr && sub == subnet && cls == 0xA0) {
+        dst == addr && sub == subnet && cls == 0xA0 && awaiting_ack_ && mt == awaiting_mt_) {
       handle_data_ack(mt, p, n, end);
       return false;
     }

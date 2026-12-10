@@ -235,6 +235,7 @@ static void test_join_and_poll() {
   CHECK(s.o.d[0] == 0xFF && s.o.d[1] == 0x03 && s.o.d[2] == 0x02 && s.o.d[7] == 0x00 && s.o.d[8] == 0xA0);
   CHECK(s.o.d[9] == 17 && s.o.d[10] == 0x06 && memcmp(s.o.d + 13, b.nd.mac + 2, 6) == 0 &&
          memcmp(s.o.d + 19, b.nd.session, 8) == 0);
+  CHECK(b.nd.st.polls == 1 && b.nd.st.poll_replies == 1);
   CHECK(memcmp(joined_session, b.nd.session, sizeof(joined_session)) == 0);
   CHECK(s.at - t0 >= 105 * MS && s.at - t0 <= 107 * MS);
 
