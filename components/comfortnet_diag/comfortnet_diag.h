@@ -111,6 +111,19 @@ inline bool is_request(const Out &o) {
 // Outgoing allow-list. ACKs (class A0) are always allowed. Data frames are
 // limited to join/maintenance replies, empty routed reads, and four narrowly
 // validated direct thermostat setting commands when the write gate is enabled.
+// CTK02 test: sending binary 64 (0x40) read back as 40, so setpoint bytes use BCD.
+inline uint8_t setpoint_to_bcd(uint8_t degrees) {
+  return uint8_t(((degrees / 10) << 4) | (degrees % 10));
+}
+
+inline bool setpoint_from_bcd(uint8_t value, uint8_t &degrees) {
+  const uint8_t tens = value >> 4;
+  const uint8_t ones = value & 0x0F;
+  if (tens > 9 || ones > 9) return false;
+  degrees = uint8_t(tens * 10 + ones);
+  return true;
+}
+
 inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
   switch (command) {
     case CTL_HEAT_SETPOINT: return value >= 50 && value <= 90;
@@ -119,6 +132,14 @@ inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
     case CTL_FAN_MODE: return value <= 1;     // Auto or manual/On
     default: return false;
   }
+}
+
+inline bool thermostat_setting_wire_value_allowed(uint8_t command, uint8_t value) {
+  if (command == CTL_HEAT_SETPOINT || command == CTL_COOL_SETPOINT) {
+    uint8_t degrees;
+    return setpoint_from_bcd(value, degrees) && thermostat_setting_value_allowed(command, degrees);
+  }
+  return thermostat_setting_value_allowed(command, value);
 }
 
 inline bool allowed_out(const Out &o, bool controls_enabled = false) {
@@ -134,7 +155,7 @@ inline bool allowed_out(const Out &o, bool controls_enabled = false) {
       return controls_enabled && o.len == 16 && o.d[0] == THERMOSTAT_ADDR && o.d[1] != 0 &&
              o.d[1] != THERMOSTAT_ADDR && o.d[2] != 0 && o.d[3] == 0 && o.d[4] == 0 && o.d[5] == 0 &&
              o.d[6] == NODE_TYPE && o.d[9] == 4 && o.d[11] == 0 && o.d[12] == 0 &&
-             thermostat_setting_value_allowed(o.d[10], o.d[13]);
+             thermostat_setting_wire_value_allowed(o.d[10], o.d[13]);
     }
     default:
       return false;
@@ -567,8 +588,11 @@ class Node {
       case CTL_FAN_MODE: bit = PENDING_FAN; slot = &pending_fan_; break;
       default: return false;
     }
-    slot->store(value);
+    const uint8_t wire_value =
+        command == CTL_HEAT_SETPOINT || command == CTL_COOL_SETPOINT ? setpoint_to_bcd(value) : value;
+    slot->store(wire_value);
     control_pending_.fetch_or(bit);
+    ev('I', "queued thermostat setting %02X: %u (wire 0x%02X)", command, value, wire_value);
     return true;
   }
   void queue_pending_setting() {
@@ -594,7 +618,7 @@ class Node {
     build(o, THERMOSTAT_ADDR, addr, subnet, 0x00, 0x00, 0x00, 0x03, 0x20,
           payload, sizeof(payload), "thermostat setting");
     queue_reply(o);
-    ev('I', "queued thermostat setting %02X value %u", command, value);
+    ev('I', "sending thermostat setting %02X wire value 0x%02X", command, value);
   }
   void handle_data_ack(uint8_t mt, const uint8_t *p, uint8_t n, int64_t end) {
     if (!awaiting_ack_ || mt != awaiting_mt_) return;

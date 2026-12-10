@@ -505,7 +505,13 @@ class Monitor {
       char detail[96] = "payload incomplete";
       if (plen >= 4) {
         if (p[0] == 0x01 || p[0] == 0x02) {
-          snprintf(detail, sizeof(detail), "value=%u", unsigned(p[3]));
+          const uint8_t tens = p[3] >> 4;
+          const uint8_t ones = p[3] & 0x0F;
+          if (tens <= 9 && ones <= 9)
+            snprintf(detail, sizeof(detail), "value=%u F (BCD 0x%02X)",
+                     unsigned(tens * 10 + ones), unsigned(p[3]));
+          else
+            snprintf(detail, sizeof(detail), "invalid BCD 0x%02X", unsigned(p[3]));
         } else if (p[0] == 0x05) {
           static const char *const modes[] = {"off", "cool", "auto", "heat"};
           snprintf(detail, sizeof(detail), "mode=%s (%u)",

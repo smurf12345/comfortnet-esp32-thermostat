@@ -51,6 +51,9 @@ Reported values within the Fahrenheit control ranges populate the entities even
 if the thermostat's configuration reply omits its scale byte. If the scale is
 unknown, setpoint writes proceed as Fahrenheit only when the write gate is ON,
 and log that assumption; a confirmed Celsius scale still blocks them.
+For the CTK02 write experiment, heat/cool setpoints are encoded as packed BCD
+(`64 °F` sends `0x64`) based on the observed `0x40` command being read back as
+`40 °F`. Status values remain decoded as decimal whole degrees.
 The same status report updates the system-mode and fan-mode controls. Auto heat
 and auto cool are represented as `Auto`; backup heat and occupied-on fan status
 are displayed as read-only options because those values are outside the write
