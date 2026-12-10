@@ -40,7 +40,7 @@ esphome:
 external_components:
   - source: github://smurf12345/comfortnet-esp32-thermostat@main
     components: [comfortnet]
-    refresh: 1d
+    refresh: 0s
 
 # Pulls comfortnet_monitor.h into the build (see components/comfortnet).
 comfortnet:
@@ -153,10 +153,9 @@ sensor:
     accuracy_decimals: 1
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
-  # Addr 02: on our bus this is registered with the coordinator but never
-  # answers (non-communicating outdoor AC); on a heat-pump system it answers.
+  # Address 02 can host different node types; its role comes from node-list 0x14.
   - platform: template
-    name: "Outdoor unit polls unanswered"
+    name: "Address 02 polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 5s
@@ -356,7 +355,7 @@ sensor:
     accuracy_decimals: 1
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_room_f;
+      float v = cn::monitor().stat_value(cn::monitor().stat_room_f, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -367,7 +366,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_rh;
+      float v = cn::monitor().stat_value(cn::monitor().stat_rh, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -377,7 +376,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_heat_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_heat_sp, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -387,7 +386,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_cool_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_cool_sp, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
 
@@ -460,19 +459,3 @@ text_sensor:
     name: "Indoor unit type"
     update_interval: 60s
     lambda: return cn::monitor().indoor_type;
-  # Appears when the thermostat's dealer menu queries identification (0x8E).
-  - platform: template
-    name: "Indoor unit identification"
-    update_interval: 60s
-    lambda: |-
-      auto &s = cn::monitor().indoor_ident;
-      if (s.empty()) return {};
-      return s;
-  # Appears when something reads the stored fault history (0x86).
-  - platform: template
-    name: "Fault history"
-    update_interval: 60s
-    lambda: |-
-      auto &s = cn::monitor().fault_history;
-      if (s.empty()) return {};
-      return s;

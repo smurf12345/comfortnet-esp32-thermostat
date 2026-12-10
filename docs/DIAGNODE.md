@@ -5,8 +5,9 @@ ComfortNet network *next to* your real thermostat as a **Diagnostic Device** (Cl
 and asks the thermostat for its status on a timer. That gives Home Assistant what a receive-only
 sniffer can never see on a thermostat + furnace bus, because nobody else asks for it:
 
-- room temperature and humidity as the thermostat measures them,
-- heat and cool setpoints.
+- room humidity and heat/cool setpoints as the thermostat reports them;
+- raw room-temperature status bytes (the scale is not confirmed, so the numeric sensor stays
+  unavailable until calibrated against the thermostat display).
 
 Your thermostat keeps running the equipment. The node only asks questions.
 
@@ -108,11 +109,15 @@ The first request goes out within a few seconds (not sooner than 15 s after join
 
 ```
 [cn.frame] ... <<< FF:03:02:02:01:00:1E:02:20:00:64:A8     our request (shown here for address 03)
-[cn] THERMOSTAT STATUS: room 70.5F rh 41% setpoints heat 68 cool 75 ...
+[cn] THERMOSTAT STATUS: room raw (see debug) rh 41% setpoints heat 68 cool 75 ...
+[cn] THERMOSTAT STATUS raw p[8..15]=44:40:04:44:49:02:13:2D
 ```
 
-and the **(via stat)** sensors fill in. **Thermostat status requests answered** counts up,
-**Thermostat status age** stays below the poll interval.
+The humidity and setpoint **(via stat)** sensors fill in. Room temperature remains unavailable until
+the raw field's scale is confirmed against the thermostat display; the monitor does not assume the
+outdoor-sensor encoding. Values expire after two poll intervals and clear immediately when status
+polling is switched off. **Thermostat status requests answered** counts up, **Thermostat status age**
+stays below the poll interval.
 
 Three outcomes are possible, and the node tells them apart:
 

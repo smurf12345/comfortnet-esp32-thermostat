@@ -3,8 +3,8 @@
 # Everything the receive-only sniffer does (same sensors, same names), plus an
 # optional bus node that joins the network NEXT TO your real thermostat as a
 # "Diagnostic Device" (ClimateTalk node type 0x1E) and asks the thermostat for
-# its status on a timer. That is what fills the "(via stat)" sensors: room
-# temperature, room humidity, heat and cool setpoints.
+# its status on a timer. Humidity and setpoints decode; room-temperature bytes
+# are logged raw until their scale is confirmed against the thermostat display.
 #
 # UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on,
 # and only harmless frames:
@@ -50,7 +50,7 @@ esphome:
 external_components:
   - source: github://smurf12345/comfortnet-esp32-thermostat@main
     components: [comfortnet, comfortnet_diag]
-    refresh: 1d
+    refresh: 1s
 
 # Pulls comfortnet_diag.h and comfortnet_monitor.h into the build and sets the
 # bus pins. Do NOT add "comfortnet:" + cn::start() as well - the node owns the UART.
@@ -249,10 +249,9 @@ sensor:
     accuracy_decimals: 1
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
-  # Addr 02: on our bus this is registered with the coordinator but never
-  # answers (non-communicating outdoor AC); on a heat-pump system it answers.
+  # Address 02 can host different node types; its role comes from node-list 0x14.
   - platform: template
-    name: "Outdoor unit polls unanswered"
+    name: "Address 02 polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 5s
@@ -451,7 +450,9 @@ sensor:
     accuracy_decimals: 1
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_room_f;
+      float v = cn::monitor().stat_value(cn::monitor().stat_room_f, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -462,7 +463,9 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_rh;
+      float v = cn::monitor().stat_value(cn::monitor().stat_rh, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -472,7 +475,9 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_heat_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_heat_sp, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -482,7 +487,9 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_cool_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_cool_sp, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
 

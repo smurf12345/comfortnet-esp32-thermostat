@@ -5,8 +5,8 @@
 //   0x02 gas furnace / 0x03 air handler  -> indoor_* values
 //   0x05 heat pump                       -> hp_* values
 // Our bus: Amana gas furnace control = network coordinator (addr 0xFF, reports
-// as node type 0x02), ComfortNet thermostat at addr 0x01. Addr 0x02 is
-// registered with the coordinator but never answers (non-communicating AC).
+// as node type 0x02), ComfortNet thermostat at addr 0x01. Other address roles
+// are learned from the coordinator's node-list message (0x14).
 //
 // What this adds over uart debug:
 //  * every byte is timestamped ON THE ESP32 (esp_timer, microseconds), so
@@ -140,16 +140,6 @@ inline const char *mt_name(uint8_t mt) {
   }
 }
 
-inline const char *node_name(uint8_t addr) {
-  switch (addr) {
-    case 0x00: return "unassigned/broadcast";
-    case 0x01: return "thermostat";
-    case 0x02: return "outdoor-unit";
-    case 0xFF: return "coordinator";
-    default: return "addr";
-  }
-}
-
 struct Latency {
   uint32_t n = 0, min_us = UINT32_MAX, max_us = 0, last_us = 0;
   uint64_t sum_us = 0;
@@ -179,6 +169,7 @@ struct Node {
 class Monitor {
  public:
   std::map<uint8_t, Node> nodes;
+  std::map<uint8_t, uint8_t> node_types;
   uint32_t frames = 0, data_frames = 0, not_acked = 0, marks = 0;
   uint32_t max_gap_ms = 0, window_max_gap_ms = 0;
   int64_t last_frame_us = 0;
@@ -212,7 +203,7 @@ class Monitor {
   // Tier-2 opportunistic decodes: appear when equipment registers (0x81 config),
   // or when the thermostat's dealer/diagnostic menus query the bus (0x8E ident,
   // 0x86 fault history, 0x1D/0x1E ECM motor data).
-  std::string indoor_ident;              // model/serial from 0x8E (type 0x02/0x03)
+  std::string indoor_ident;              // model/board, firmware, and serial from 0x8E
   std::string stat_ident;                // same, from the thermostat (type 0x01)
   float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
   float indoor_btu = NAN;                // config d[4] * 1000
@@ -224,6 +215,7 @@ class Monitor {
   // node (or our future bus-node firmware) polls the thermostat.
   float stat_room_f = NAN, stat_rh = NAN;
   float stat_heat_sp = NAN, stat_cool_sp = NAN;
+  int64_t stat_status_us = 0;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
@@ -232,6 +224,28 @@ class Monitor {
   // joined: its own address and the node type its last request asked about.
   // Both stay 0 in the receive-only sniffer.
   volatile uint8_t self_addr = 0, self_req_type = 0;
+
+  const char *node_name(uint8_t addr) const {
+    if (addr == 0xFF) return "coordinator";
+    auto it = node_types.find(addr);
+    if (it == node_types.end() || it->second == 0) return "addr";
+    switch (it->second) {
+      case 0x01: return "thermostat";
+      case 0x02: return "gas-furnace";
+      case 0x03: return "air-handler";
+      case 0x05: return "heat-pump";
+      case 0x1D: return "gateway";
+      case 0x1E: return "diagnostic-device";
+      default: return "node";
+    }
+  }
+
+  float stat_value(float value, int64_t now, bool polling_enabled, int64_t poll_interval_us) const {
+    if (!polling_enabled || !stat_status_us || poll_interval_us <= 0 ||
+        now < stat_status_us || now - stat_status_us > 2 * poll_interval_us)
+      return NAN;
+    return value;
+  }
 
   void on_frame(const Frame &f) {
     const uint8_t dst = f.d[0], src = f.d[1], mt = f.d[7], cls = f.d[8], plen = f.d[9];
@@ -284,14 +298,14 @@ class Monitor {
     }
     if (is_poll) {
       Node &n = nodes[dst];
-      if (n.polls == 0 && dst != 0x01 && dst != 0x02)
-        ESP_LOGI(TAG, "[%s] coordinator probing address %02X", wall.c_str(), dst);
+      if (n.polls == 0 && dst != 0x01)
+        ESP_LOGI(TAG, "[%s] coordinator polling address %02X (%s)", wall.c_str(), dst, node_name(dst));
       if (n.last_poll_us) {
         n.last_poll_gap_ms = uint32_t((f.last_us - n.last_poll_us) / 1000);
         if (n.last_poll_gap_ms > n.max_poll_gap_ms) n.max_poll_gap_ms = n.last_poll_gap_ms;
         if (n.last_poll_gap_ms > n.window_max_poll_gap_ms) n.window_max_poll_gap_ms = n.last_poll_gap_ms;
-        // Only warn about nodes that have answered before; the registered-but-
-        // silent AC at addr 02 is re-polled every ~13 s and would spam forever.
+        // Only warn about nodes that have answered before; unused addresses may
+        // be probed repeatedly without indicating a previously-working node failed.
         if (n.replies > 0 && n.consec_unanswered > 0)
           ESP_LOGW(TAG, "[%s] coordinator re-polled %02X (%s) after %lu ms (unanswered run=%lu)", wall.c_str(),
                    dst, node_name(dst), (unsigned long)n.last_poll_gap_ms, (unsigned long)n.consec_unanswered);
@@ -317,6 +331,14 @@ class Monitor {
     }
     if (cls != 0x20) return;
     ++data_frames;
+    if (mt == 0x14 && src == 0xFF && plen) {
+      node_types.clear();
+      node_types[0xFF] = p[0];
+      for (size_t addr = 1; addr < plen; ++addr) {
+        if (p[addr]) node_types[uint8_t(addr)] = p[addr];
+        else node_types.erase(uint8_t(addr));
+      }
+    }
 
     // ---- data-class events
     if (mt == 0x79) return;  // discovery broadcast every ~6 s: counted only
@@ -583,20 +605,16 @@ class Monitor {
       }
       if (!d[0] && !d[1]) hp_fault_logged_ = false;
     } else if (nt == 0x01 && n >= 11) {  // thermostat (only if something polls the stat)
-      // d[7..8] display temp, same 16-bit format as the outdoor sensor:
-      // bit 15 valid, bit 14 negative, bits 13-4 whole degrees, bits 3-0 sixteenths.
-      const uint16_t v = uint16_t((d[7] << 8) | d[8]);
-      if (v & 0x8000) {
-        float t = float((v >> 4) & 0x3FF) + (v & 0x0F) / 16.0f;
-        if (v & 0x4000) t = -t;
-        stat_room_f = t;
-      }
+      if (plen > 15)
+        ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw p[8..15]=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
+                 wall.c_str(), p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
       if (n >= 29) stat_rh = d[28];
+      stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: room %.1fF rh %.0f%% setpoints heat %.0f cool %.0f (working %u) "
+               "THERMOSTAT STATUS: room raw (see debug) rh %.0f%% setpoints heat %.0f cool %.0f (working %u) "
                "op=%u | faults %02X/%02X",
-               stat_room_f, stat_rh, stat_heat_sp, stat_cool_sp, d[6], d[2], d[0], d[1]);
+               stat_rh, stat_heat_sp, stat_cool_sp, d[6], d[2], d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
     }
   }
@@ -619,12 +637,10 @@ class Monitor {
              fuel[(d[2] >> 2) & 3], unsigned(d[0] >> 4));
   }
 
-  // 0x8E identification replies: manufacturer id (2B LE), version/revision,
-  // count N, then (N+1) pairs of null-terminated strings (sw version, revision),
-  // serial, 10 bytes of build/test/install dates, then address, zip,
-  // manufacturer, control name, model strings.
+  // The furnace's 0x8E response uses three strings after its 4-byte header;
+  // other devices may use the standard counted MDI layout.
   void decode_ident(uint8_t src, uint8_t nt, const uint8_t *p, uint8_t plen) {
-    if (plen < 6) return;
+    if (plen < 7) return;
     size_t at = 4;
     auto get_str = [&](char *out, size_t cap) -> bool {
       size_t o = 0;
@@ -637,20 +653,33 @@ class Monitor {
       ++at;  // skip the terminator
       return true;
     };
-    char tmp[48], serial[48] = "", manu[48] = "", cname[48] = "", model[48] = "";
-    const unsigned pairs = unsigned(p[3]) + 1;
-    for (unsigned i = 0; i < pairs * 2; ++i)
-      if (!get_str(tmp, sizeof(tmp))) return;
-    if (!get_str(serial, sizeof(serial))) return;
-    at += 10;  // sizes + dates block
-    char addr_s[48], zip[16];
-    if (get_str(addr_s, sizeof(addr_s)) && get_str(zip, sizeof(zip)) &&
-        get_str(manu, sizeof(manu)) && get_str(cname, sizeof(cname)))
-      get_str(model, sizeof(model));
+    char model_board[48], firmware[32], serial[48];
+    bool short_layout = p[3] == 1 && get_str(model_board, sizeof(model_board)) &&
+                        get_str(firmware, sizeof(firmware)) &&
+                        get_str(serial, sizeof(serial));
+    if (short_layout) {
+      for (size_t i = at; i < plen; ++i)
+        if (p[i] != 0) { short_layout = false; break; }
+    }
     char buf[160];
-    snprintf(buf, sizeof(buf), "%s %s serial %s%s%s", manu[0] ? manu : "?",
-             model[0] ? model : cname, serial[0] ? serial : "?",
-             cname[0] && model[0] ? " " : "", cname[0] && model[0] ? cname : "");
+    if (short_layout) {
+      snprintf(buf, sizeof(buf), "%s fw %s serial %s", model_board, firmware, serial);
+    } else {
+      at = 4;
+      char tmp[48], manu[48] = "", cname[48] = "", model[48] = "";
+      const unsigned pairs = unsigned(p[3]) + 1;
+      for (unsigned i = 0; i < pairs * 2; ++i)
+        if (!get_str(tmp, sizeof(tmp))) return;
+      if (!get_str(serial, sizeof(serial))) return;
+      at += 10;
+      char addr_s[48], zip[16];
+      if (get_str(addr_s, sizeof(addr_s)) && get_str(zip, sizeof(zip)) &&
+          get_str(manu, sizeof(manu)) && get_str(cname, sizeof(cname)))
+        get_str(model, sizeof(model));
+      snprintf(buf, sizeof(buf), "%s %s serial %s%s%s", manu[0] ? manu : "?",
+               model[0] ? model : cname, serial[0] ? serial : "?",
+               cname[0] && model[0] ? " " : "", cname[0] && model[0] ? cname : "");
+    }
     ESP_LOGI(TAG, "[%s] IDENTIFICATION from %02X (%s, type %02X): %s", wall.c_str(),
              src, node_name(src), nt, buf);
     if (nt == 0x02 || nt == 0x03) indoor_ident = buf;
@@ -708,6 +737,7 @@ class Monitor {
   uint8_t dma_mdi_ = 0, dma_start_ = 0;  // last 0x1D request, for decoding 0x1E replies
 
   void track_change(uint8_t src, uint8_t dst, uint8_t nt, uint8_t mt, const uint8_t *p, uint8_t plen) {
+    if (mt == 0xFD && plen == 0) return;
     // nt (header byte 6) = type of the node that originated the data, so data
     // relayed for different node types is tracked separately.
     const uint32_t key = (uint32_t(src) << 24) | (uint32_t(dst) << 16) | (uint32_t(nt) << 8) | mt;

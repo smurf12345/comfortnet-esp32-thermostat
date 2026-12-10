@@ -131,10 +131,9 @@ sensor:
     accuracy_decimals: 1
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
-  # Addr 02: on our bus this is registered with the coordinator but never
-  # answers (non-communicating outdoor AC); on a heat-pump system it answers.
+  # Address 02 can host different node types; its role comes from node-list 0x14.
   - platform: template
-    name: "Outdoor unit polls unanswered"
+    name: "Address 02 polls unanswered"
     accuracy_decimals: 0
     state_class: total_increasing
     update_interval: 5s
@@ -304,7 +303,7 @@ sensor:
     accuracy_decimals: 1
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_room_f;
+      float v = cn::monitor().stat_value(cn::monitor().stat_room_f, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -315,7 +314,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_rh;
+      float v = cn::monitor().stat_value(cn::monitor().stat_rh, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -325,7 +324,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_heat_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_heat_sp, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -335,7 +334,7 @@ sensor:
     accuracy_decimals: 0
     update_interval: 30s
     lambda: |-
-      float v = cn::monitor().stat_cool_sp;
+      float v = cn::monitor().stat_value(cn::monitor().stat_cool_sp, esp_timer_get_time(), true, 60000000);
       if (std::isnan(v)) return {};
       return v;
 

@@ -34,7 +34,12 @@ Example, the thermostat (01) asking the air handler (FF) for its status:
 | `02` | Heat pump | `05` |
 | `00` | Unaddressed / broadcast | |
 
-The air handler hands out addresses. It holds `01` for the thermostat even while no thermostat is connected: it keeps polling `01` every ~10 s indefinitely.
+These are examples, not fixed address-to-role rules. Message `14` supplies a node-type
+byte for the coordinator and each address in order; the monitor uses it to label nodes.
+For example, `02 01 1E` means coordinator type `02`, thermostat type `01`, and a
+Diagnostic Device at address `02` (`1E`). The air handler hands out addresses. It holds
+`01` for the thermostat even while no thermostat is connected: it keeps polling `01`
+every ~10 s indefinitely.
 
 ## Joining (what the thermostat must answer)
 
@@ -72,9 +77,13 @@ network-layer frames carry node type `A5`, "network coordinator"):
 
 `components/comfortnet_diag` uses this to join as node type `1E` (Diagnostic Device; `1D` is Gateway)
 and ask the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`. The thermostat's status
-reply (`82`, node type `01`) carries the room temperature in bytes 7–8 after the 2-byte reply header
-(same 16-bit format as the outdoor sensor), heat and cool setpoints in bytes 9 and 10, and room
-humidity in byte 28. See [DIAGNODE.md](DIAGNODE.md) for the status of this on real equipment.
+reply (`82`, node type `01`) carries working setpoint at MDI offset 6, display temperature at offsets
+7–8, heat/cool setpoints at offsets 9/10, and room humidity at offset 28, after the 2-byte reply
+header. The ClimateTalk Python MDI exposes the display-temperature slot, but its conversion does not
+establish a reliable scale for this thermostat's captured bytes. The monitor therefore logs payload
+bytes 8–15 without assigning a temperature interpretation and leaves the Fahrenheit sensor
+unavailable until the scale is calibrated. See [DIAGNODE.md](DIAGNODE.md) for the status of this on
+real equipment.
 
 ## Control commands (message type `03`)
 

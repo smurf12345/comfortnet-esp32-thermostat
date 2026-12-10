@@ -2,7 +2,7 @@
 // ComfortNet / ClimateTalk RECEIVE-ONLY bus monitor for ESPHome (ESP-IDF).
 // Equipment: Goodman MBVC2000AA-1AD (network coordinator, addr 0xFF),
 //            CTK02AA thermostat (node type 0x01, addr 0x01 in our captures),
-//            DSZC180361AE heat pump (node type 0x05, addr 0x02 in our captures).
+//            DSZC180361AE heat pump (node type 0x05 in our captures).
 //
 // What this adds over uart debug:
 //  * every byte is timestamped ON THE ESP32 (esp_timer, microseconds), so
@@ -127,16 +127,6 @@ inline const char *mt_name(uint8_t mt) {
   }
 }
 
-inline const char *node_name(uint8_t addr) {
-  switch (addr) {
-    case 0x00: return "unassigned/broadcast";
-    case 0x01: return "thermostat";
-    case 0x02: return "heat-pump";
-    case 0xFF: return "air-handler/coordinator";
-    default: return "addr";
-  }
-}
-
 struct Latency {
   uint32_t n = 0, min_us = UINT32_MAX, max_us = 0, last_us = 0;
   uint64_t sum_us = 0;
@@ -166,6 +156,7 @@ struct Node {
 class Monitor {
  public:
   std::map<uint8_t, Node> nodes;
+  std::map<uint8_t, uint8_t> node_types;
   uint32_t frames = 0, data_frames = 0, not_acked = 0, marks = 0;
   uint32_t max_gap_ms = 0, window_max_gap_ms = 0;
   int64_t last_frame_us = 0;
@@ -190,6 +181,21 @@ class Monitor {
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
   bool log_all = true;
+
+  const char *node_name(uint8_t addr) const {
+    if (addr == 0xFF) return "coordinator";
+    auto it = node_types.find(addr);
+    if (it == node_types.end() || it->second == 0) return "addr";
+    switch (it->second) {
+      case 0x01: return "thermostat";
+      case 0x02: return "gas-furnace";
+      case 0x03: return "air-handler";
+      case 0x05: return "heat-pump";
+      case 0x1D: return "gateway";
+      case 0x1E: return "diagnostic-device";
+      default: return "node";
+    }
+  }
 
   void on_frame(const Frame &f) {
     const uint8_t dst = f.d[0], src = f.d[1], mt = f.d[7], cls = f.d[8], plen = f.d[9];
@@ -242,8 +248,8 @@ class Monitor {
     }
     if (is_poll) {
       Node &n = nodes[dst];
-      if (n.polls == 0 && dst != 0x01 && dst != 0x02)
-        ESP_LOGI(TAG, "[%s] coordinator probing address %02X", wall.c_str(), dst);
+      if (n.polls == 0 && dst != 0x01)
+        ESP_LOGI(TAG, "[%s] coordinator polling address %02X (%s)", wall.c_str(), dst, node_name(dst));
       if (n.last_poll_us) {
         n.last_poll_gap_ms = uint32_t((f.last_us - n.last_poll_us) / 1000);
         if (n.last_poll_gap_ms > n.max_poll_gap_ms) n.max_poll_gap_ms = n.last_poll_gap_ms;
@@ -273,6 +279,14 @@ class Monitor {
     }
     if (cls != 0x20) return;
     ++data_frames;
+    if (mt == 0x14 && src == 0xFF && plen) {
+      node_types.clear();
+      node_types[0xFF] = p[0];
+      for (size_t addr = 1; addr < plen; ++addr) {
+        if (p[addr]) node_types[uint8_t(addr)] = p[addr];
+        else node_types.erase(uint8_t(addr));
+      }
+    }
 
     // ---- data-class events
     if (mt == 0x79) return;  // discovery broadcast every ~6 s: counted only

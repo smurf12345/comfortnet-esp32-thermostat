@@ -43,6 +43,7 @@ struct Bus {
   int64_t now = 1000 * MS;
   std::vector<Sent> sent;
   cn::Decoder dec;
+  uint8_t last_discovery_session[8] = {};
 
   Bus() {
     static const uint8_t mac[8] = {0x00, 0x00, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
@@ -107,6 +108,7 @@ struct Bus {
     CHECK(s.o.d[7] == 0xF9 && s.o.d[8] == 0x20 && s.o.d[0] == 0xFF && s.o.d[1] == 0x00 && s.o.d[9] == 18);
     CHECK(s.at - t0 >= 150 * MS && s.at - t0 <= 1201 * MS);   // inside the slot window
     CHECK(s.o.d[10] == ctd::NODE_TYPE && memcmp(s.o.d + 12, nd.mac, 8) == 0 && s.o.d[20] == ctd::NODE_TYPE);
+    memcpy(last_discovery_session, s.o.d + 20, sizeof(last_discovery_session));
     std::vector<uint8_t> p = {offer_addr, 0x02};
     p.insert(p.end(), s.o.d + 12, s.o.d + 28);   // MAC + session, echoed by the coordinator
     p.push_back(0x01);
@@ -179,6 +181,9 @@ static void test_join_and_poll() {
   const uint8_t addr = b.join(0x03);
   CHECK(addr == 0x03 && b.nd.subnet == 0x02 && b.count(0xFA, 0x20) == 1);
   CHECK(b.nd.session[0] == ctd::NODE_TYPE);
+  CHECK(memcmp(b.last_discovery_session, b.nd.session, sizeof(b.last_discovery_session)) != 0);
+  const uint8_t joined_session[8] = {b.nd.session[0], b.nd.session[1], b.nd.session[2], b.nd.session[3],
+                                     b.nd.session[4], b.nd.session[5], b.nd.session[6], b.nd.session[7]};
 
   // Poll -> ACK 105 ms later, with the same payload shape the thermostat uses.
   b.poll(0x03);
@@ -188,6 +193,7 @@ static void test_join_and_poll() {
   CHECK(s.o.d[0] == 0xFF && s.o.d[1] == 0x03 && s.o.d[2] == 0x02 && s.o.d[7] == 0x00 && s.o.d[8] == 0xA0);
   CHECK(s.o.d[9] == 17 && s.o.d[10] == 0x06 && memcmp(s.o.d + 13, b.nd.mac + 2, 6) == 0 &&
          memcmp(s.o.d + 19, b.nd.session, 8) == 0);
+  CHECK(memcmp(joined_session, b.nd.session, sizeof(joined_session)) == 0);
   CHECK(s.at - t0 >= 105 * MS && s.at - t0 <= 107 * MS);
 
   // Polls for other addresses and data for the thermostat are none of our business.
@@ -201,7 +207,7 @@ static void test_join_and_poll() {
   CHECK(b.last().d[7] == 0x7B && b.last().d[8] == 0xA0);
   b.poll(0x03); b.run(300);
   CHECK(b.last().d[7] == 0xFB && b.last().d[8] == 0x20 && b.last().d[10] == ctd::NODE_TYPE &&
-         memcmp(b.last().d + 11, b.nd.mac, 8) == 0);
+         memcmp(b.last().d + 11, b.nd.mac, 8) == 0 && memcmp(b.last().d + 19, joined_session, 8) == 0);
   b.coord_ack(0x03, 0, 0, 0, 0xFB); b.run(300);
   CHECK(b.nd.outbox_size() == 0);
 
@@ -332,13 +338,49 @@ static void test_monitor_hint() {
   m.self_addr = 0x03; m.self_req_type = 0x01;
   std::vector<uint8_t> st(31, 0);   // 2-byte status header + 29 bytes
   st[9] = 0x84; st[10] = 0x68; st[11] = 68; st[12] = 75; st[30] = 41;
+  st[14] = 0x13; st[15] = 0x2D;
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
-  CHECK(m.stat_room_f == 70.5f && m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
+  CHECK(std::isnan(m.stat_room_f) && m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41);
+  CHECK(m.stat_status_us == 5000000);
+  CHECK(m.stat_value(m.stat_rh, 45000000, true, 20000000) == 41);
+  CHECK(std::isnan(m.stat_value(m.stat_rh, 45000001, true, 20000000)));
+  CHECK(std::isnan(m.stat_value(m.stat_rh, 5000000, false, 20000000)));
   CHECK(std::isnan(m.indoor_cfm) && m.indoor_type == "unknown");
   // Without the hint (plain sniffer) the same bytes from the furnace to the thermostat are furnace status.
   cn::Monitor s;
   s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, st, 5000000));
   CHECK(std::isnan(s.stat_room_f) && !std::isnan(s.indoor_cfm));
+
+  cn::Monitor roles;
+  roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20,
+                    {0x02, 0x01, 0x1E, 0}, 6000000));
+  CHECK(strcmp(roles.node_name(0xFF), "coordinator") == 0);
+  CHECK(strcmp(roles.node_name(0x01), "thermostat") == 0);
+  CHECK(strcmp(roles.node_name(0x02), "diagnostic-device") == 0);
+  roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20, {0x02, 0x01, 0x05}, 6500000));
+  CHECK(strcmp(roles.node_name(0x02), "heat-pump") == 0);
+
+  cn::Monitor ident;
+  std::vector<uint8_t> id = {0x14, 0x00, 0x10, 0x01};
+  auto append = [&](const char *v) { while (*v) id.push_back(uint8_t(*v++)); id.push_back(0); };
+  append("S9241F2001~PCBKF202"); append("1.07"); append("1628J32382");
+  id.insert(id.end(), 17, 0);
+  ident.on_frame(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x8E, 0x20, id, 7000000));
+  CHECK(ident.indoor_ident == "S9241F2001~PCBKF202 fw 1.07 serial 1628J32382");
+
+  cn::Monitor standard_ident;
+  std::vector<uint8_t> standard_id = {0x14, 0x00, 0x10, 0x00};
+  auto append_standard = [&](const char *v) {
+    while (*v) standard_id.push_back(uint8_t(*v++));
+    standard_id.push_back(0);
+  };
+  append_standard("SW1"); append_standard("REV1"); append_standard("SN123");
+  standard_id.insert(standard_id.end(), 10, 0);
+  append_standard("address"); append_standard("zip"); append_standard("Goodman");
+  append_standard("CONTROL"); append_standard("MODEL");
+  standard_ident.on_frame(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x8E, 0x20,
+                             standard_id, 8000000));
+  CHECK(standard_ident.indoor_ident == "Goodman MODEL serial SN123 CONTROL");
   printf("monitor hint ok\n");
 }
 
