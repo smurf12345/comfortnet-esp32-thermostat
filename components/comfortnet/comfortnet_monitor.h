@@ -655,9 +655,9 @@ class Monitor {
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
                "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% setpoints heat %.0f cool %.0f "
-               "(working %u) op=%u | faults %02X/%02X",
+               "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
                unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh, stat_heat_sp,
-               stat_cool_sp, d[6], d[2], d[0], d[1]);
+               stat_cool_sp, d[6], d[2], stat_fan_setting, d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
     }
   }

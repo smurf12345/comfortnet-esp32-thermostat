@@ -286,6 +286,8 @@ static void test_thermostat_settings() {
   b.nd.set_controls_enabled(true);
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_CELSIUS);
   CHECK(!b.nd.set_heat_setpoint(68));
+  cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_UNKNOWN);
+  CHECK(!b.nd.set_heat_setpoint(68));
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
 
   const auto send_setting = [&](uint8_t command, uint8_t value) {
@@ -461,6 +463,19 @@ static void test_monitor_hint() {
   cfg[12] = 0x00;
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20, cfg, 5600000));
   CHECK(m.stat_temp_scale == "celsius" && m.stat_temp_scale_id.load() == cn::TEMP_SCALE_CELSIUS);
+
+  cn::Monitor short_config;
+  std::vector<uint8_t> short_cfg = {0x00, 0x09, 0xF2, 0x21, 0x5A, 0x00, 0x46, 0x01, 0x06, 0xD0, 0x07};
+  short_config.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20,
+                           short_cfg, 5700000));
+  CHECK(short_config.stat_temp_scale_id.load() == cn::TEMP_SCALE_UNKNOWN);
+
+  st[32] = 0;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5800000));
+  CHECK(m.stat_fan_setting == 0);
+  st[32] = 2;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5900000));
+  CHECK(m.stat_fan_setting == 2);
 
   cn::Monitor roles;
   roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20,

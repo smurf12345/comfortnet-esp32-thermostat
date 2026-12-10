@@ -47,6 +47,9 @@ The exposed settings are:
 The heat and cool setpoint controls start without a value. A fresh thermostat
 status report populates them with the current setpoints; Home Assistant changes
 are shown optimistically and reconciled against the next status report.
+Reported values within the Fahrenheit control ranges populate the entities even
+if the thermostat's configuration reply omits its scale byte. This readback does
+not remove the Fahrenheit-confirmation guard on writes.
 The same status report updates the system-mode and fan-mode controls. Auto heat
 and auto cool are represented as `Auto`; backup heat and occupied-on fan status
 are displayed as read-only options because those values are outside the write

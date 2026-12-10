@@ -109,7 +109,6 @@ interval:
                        id(log_all_frames).state);
           static int64_t last_synced_mode_status_us = 0;
           static int64_t last_synced_setpoint_status_us = 0;
-          static int64_t last_unscaled_status_us = 0;
           auto &monitor = cn::monitor();
           const int64_t status_us = monitor.stat_status_us;
           const int64_t now = esp_timer_get_time();
@@ -138,18 +137,13 @@ interval:
               last_synced_mode_status_us = status_us;
             }
             if (status_us != last_synced_setpoint_status_us) {
-              if (monitor.stat_temp_scale_id.load() == cn::TEMP_SCALE_FAHRENHEIT) {
-                const float heat = monitor.stat_heat_sp;
-                const float cool = monitor.stat_cool_sp;
-                if (std::isfinite(heat) && heat >= 50 && heat <= 90)
-                  id(heat_setpoint_write).publish_state(heat);
-                if (std::isfinite(cool) && cool >= 60 && cool <= 90)
-                  id(cool_setpoint_write).publish_state(cool);
-                last_synced_setpoint_status_us = status_us;
-              } else if (status_us != last_unscaled_status_us) {
-                ESP_LOGD("diag", "waiting for Fahrenheit config before publishing thermostat setpoints");
-                last_unscaled_status_us = status_us;
-              }
+              const float heat = monitor.stat_heat_sp;
+              const float cool = monitor.stat_cool_sp;
+              if (std::isfinite(heat) && heat >= 50 && heat <= 90)
+                id(heat_setpoint_write).publish_state(heat);
+              if (std::isfinite(cool) && cool >= 60 && cool <= 90)
+                id(cool_setpoint_write).publish_state(cool);
+              last_synced_setpoint_status_us = status_us;
             }
           }
 
