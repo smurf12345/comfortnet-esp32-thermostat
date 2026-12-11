@@ -10,7 +10,7 @@ set of thermostat setting commands. The node does not replace the real thermosta
   unavailable until calibrated against the thermostat display).
 
 Your thermostat keeps running the equipment. Polling is read-only; setting writes require their own
-explicit switch and are restricted to four allow-listed commands.
+explicit switch and are restricted to narrowly allow-listed commands.
 
 > **Status: experimental.** The network layer is the one the thermostat firmware in this repo uses, and
 > it matches the join and poll traffic captured from a live Amana gas furnace byte for byte. What has
@@ -27,13 +27,13 @@ Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on t
 | ACK (class `A0`) | ~105 ms after a poll or a data frame addressed to it |
 | Node ID (`FB`), node list echo (`94`), `85`, shared-data echo (`FD`) | only as answers to the coordinator's questions |
 | Get status (`02`), empty payload, to the coordinator, routed to node type `01` | once per poll interval, only with the poll switch ON |
-| Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the four settings below |
+| Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the settings below |
 
 Every frame is checked against `allowed_out()` again immediately before transmission. For message `03`,
 the allow-list also requires the thermostat destination, this node's source type, the direct-send header,
 the exact four-byte command shape, and a valid value. Equipment demand commands and all other command
-IDs are refused. Humidification setpoint (`5E`) is intentionally unavailable because the upstream
-ClimateTalk class defines its ID but does not implement its value encoder.
+IDs are refused. Humidification target (`5E`) is experimental: its payload assumption is not verified
+by the upstream value encoder, so use it only as a controlled test.
 
 The exposed settings are:
 
@@ -43,10 +43,11 @@ The exposed settings are:
 | Cool setpoint | `02` | `60..90 °F`, whole degrees |
 | System mode | `05` | Off `00`, Cool `01`, Auto `02`, Heat `03` |
 | Fan mode | `07` | Auto `00`, On/manual `01` |
+| Humidification target | `5E` | Experimental: `0..100%`; `0` means disabled |
 
-The heat and cool setpoint controls start without a value. A fresh thermostat
-status report populates them with the current setpoints; Home Assistant changes
-are shown optimistically and reconciled against the next status report.
+The heat, cool, and humidification target controls start without a value. A fresh
+thermostat status report populates them with the current settings; Home Assistant
+changes are shown optimistically and reconciled against the next status report.
 Periodic template entities continue updating in Home Assistant, but identical
 numeric and text states are filtered to avoid repeated state logs. Time-based
 metrics can still change while the bus is quiet.
@@ -63,6 +64,12 @@ Setpoint writes are rejected if the thermostat reports Celsius. When its scale i
 operator's Fahrenheit assumption is used only after enabling the write gate. Commands are sent one
 at a time in response to a poll, and are not replayed after a rejoin or reboot. The response counter
 records thermostat `83` replies; a link ACK alone does not mean the requested setting took effect.
+
+The humidification target is an experimental control based on status MDI byte 5 (`0` means not
+enabled) and the one-byte `0x5E` target assumption. Set it to `0` to disable, or `1..100` for a
+target percentage. It uses the same default-off write gate. The separate `0x5A` humidification
+configuration command is not sent because its bit layout/semantics have not yet been confirmed for
+this thermostat. Verify the next status report after each test; a link ACK alone is not confirmation.
 
 More built-in manners:
 
@@ -179,8 +186,8 @@ writes**, then change exactly one setting and confirm both the `03` frame and th
 reply. Check the physical thermostat display before testing another command. The write switch is
 forced OFF on reboot; turn it OFF immediately if the thermostat does not show the expected setting.
 
-Do not use the write switch for equipment demands. Do not expect humidification setpoint control yet:
-that command remains blocked pending confirmation of its payload encoding.
+Do not use the write switch for equipment demands. Humidification target control is experimental;
+test it separately and verify both the thermostat display and subsequent status readback.
 
 ## Backing out
 
@@ -206,9 +213,9 @@ was switched OFF stays OFF.
 |---|---|
 | switch **Bus node: join network** | OFF = silent. ON = join and answer polls |
 | switch **Bus node: poll thermostat status** | ON = send the status request every interval |
-| switch **Thermostat: allow setting writes** | default OFF (including after reboot); gates four thermostat settings |
+| switch **Thermostat: allow setting writes** | default OFF (including after reboot); gates all thermostat settings |
 | number **Bus node: poll interval** | seconds between status requests (15 to 600) |
-| numbers/selects **Thermostat: … command** | heat/cool setpoints, system mode, and fan mode |
+| numbers/selects **Thermostat: … command** | heat/cool setpoints, system/fan modes, and humidification target |
 | button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
 | button **Bus node: log summary** | one log line with all node counters |
 | text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |

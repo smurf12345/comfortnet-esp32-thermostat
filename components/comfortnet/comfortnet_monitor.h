@@ -221,7 +221,7 @@ class Monitor {
   // diagnostic node. The display-temperature encoding is retained raw until
   // its scale is verified against the CTK02.
   float stat_room_f = NAN, stat_display_temp_raw = NAN, stat_rh = NAN;
-  float stat_heat_sp = NAN, stat_cool_sp = NAN;
+  float stat_heat_sp = NAN, stat_cool_sp = NAN, stat_humidification_sp = NAN;
   std::string stat_temp_scale = "unknown";
   std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
@@ -489,6 +489,7 @@ class Monitor {
       case 0x02: what = "COOL SETPOINT"; break;
       case 0x05: what = "SYSTEM MODE"; break;
       case 0x07: what = "FAN KEY"; break;
+      case 0x5E: what = "HUMIDIFICATION SETPOINT"; break;
       case 0x62: what = "DEHUMIDIFY"; break;
       case 0x63: what = "HUMIDIFY"; break;
       case 0x64: what = "HEAT"; break;
@@ -500,12 +501,15 @@ class Monitor {
       default: what = "control"; break;
     }
     char hx[64]; to_hex(p, plen < 16 ? plen : 16, hx, sizeof(hx));
-    const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x07;
+    const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x07 || p[0] == 0x5E;
     if (setting) {
       char detail[96] = "payload incomplete";
       if (plen >= 4) {
         if (p[0] == 0x01 || p[0] == 0x02) {
           snprintf(detail, sizeof(detail), "value=%u", unsigned(p[3]));
+        } else if (p[0] == 0x5E) {
+          snprintf(detail, sizeof(detail), "target=%u%% (%s)", unsigned(p[3]),
+                   p[3] == 0 ? "disabled" : "enabled");
         } else if (p[0] == 0x05) {
           static const char *const modes[] = {"off", "cool", "auto", "heat"};
           snprintf(detail, sizeof(detail), "mode=%s (%u)",
@@ -649,14 +653,17 @@ class Monitor {
                  d[7], d[8], d[12], d[13]);
       stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
+      if (n >= 6) stat_humidification_sp = d[5];
       if (n >= 29) stat_rh = d[28];
       if (n >= 3) stat_system_mode = d[2];
       if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% setpoints heat %.0f cool %.0f "
+               "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% humidification target %u%% (%s) "
+               "setpoints heat %.0f cool %.0f "
                "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
-               unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh, stat_heat_sp,
+               unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
+               unsigned(stat_humidification_sp), stat_humidification_sp == 0 ? "disabled" : "enabled", stat_heat_sp,
                stat_cool_sp, d[6], d[2], stat_fan_setting, d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
     }

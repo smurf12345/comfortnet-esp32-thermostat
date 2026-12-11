@@ -5,8 +5,8 @@
 # "Diagnostic Device" (ClimateTalk node type 0x1E) and asks the thermostat for
 # status plus its display-scale configuration. Humidity and setpoints decode;
 # room-temperature bytes are logged raw until their encoding is confirmed.
-# Four thermostat setting commands are available behind a separate, default-OFF
-# write switch; humidity setpoint writes remain unavailable pending verification.
+# Thermostat setting commands are available behind a separate, default-OFF
+# write switch; humidification target control is experimental.
 #
 # UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on:
 #   * "Bus node: join network" OFF (the default)  -> completely silent; it
@@ -15,10 +15,10 @@
 #     (never the thermostat's), ACKs the polls it then receives.
 #   * "Bus node: poll thermostat status" ON -> additionally sends status/config
 #     read requests per interval.
-#   * "Thermostat: allow setting writes" ON -> allows only heat/cool setpoints,
-#     Off/Cool/Auto/Heat mode, and Auto/On fan commands. Keep this OFF unless
+#   * "Thermostat: allow setting writes" ON -> allows only the documented
+#     thermostat settings, including an experimental humidification target. Keep this OFF unless
 #     you are deliberately testing a setting change. Equipment-demand commands
-#     and humidification setpoint writes are not available.
+#     and humidification configuration writes are not available.
 #
 # READ docs/DIAGNODE.md BEFORE TURNING THE SWITCHES ON - it has the staged
 # bring-up, what to look for in the log, and how to back out.
@@ -143,6 +143,9 @@ interval:
                 id(heat_setpoint_write).publish_state(heat);
               if (std::isfinite(cool) && cool >= 60 && cool <= 90)
                 id(cool_setpoint_write).publish_state(cool);
+              const float humidification = monitor.stat_humidification_sp;
+              if (std::isfinite(humidification) && humidification >= 0 && humidification <= 100)
+                id(humidification_setpoint_write).publish_state(humidification);
               last_synced_setpoint_status_us = status_us;
             }
           }
@@ -221,6 +224,18 @@ number:
     optimistic: true
     set_action:
       - lambda: ctd::set_cool_setpoint_f(x);
+  - platform: comfortnet_diag
+    id: humidification_setpoint_write
+    name: "Thermostat: humidification target"
+    icon: mdi:water-percent
+    unit_of_measurement: "%"
+    mode: box
+    min_value: 0
+    max_value: 100
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: ctd::set_humidification_setpoint_pct(x);
 
 select:
   - platform: template

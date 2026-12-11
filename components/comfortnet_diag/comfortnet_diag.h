@@ -22,7 +22,7 @@
 // raw; the scale flag is reported but not used to guess its numeric conversion.
 //
 // Optional thermostat settings are available only behind a separate, default-OFF
-// switch and a strict four-command allow-list. The diagnostic node cannot send
+// switch and a strict allow-list. The diagnostic node cannot send
 // equipment demands or arbitrary control payloads.
 //
 // Three independent switches, OFF until turned on:
@@ -64,6 +64,7 @@ constexpr uint8_t CTL_HEAT_SETPOINT = 0x01;
 constexpr uint8_t CTL_COOL_SETPOINT = 0x02;
 constexpr uint8_t CTL_SYSTEM_MODE = 0x05;
 constexpr uint8_t CTL_FAN_MODE = 0x07;
+constexpr uint8_t CTL_HUMIDIFICATION_SETPOINT = 0x5E;
 constexpr int64_t MS = 1000;
 
 struct Config {
@@ -109,7 +110,7 @@ inline bool is_request(const Out &o) {
 }
 
 // Outgoing allow-list. ACKs (class A0) are always allowed. Data frames are
-// limited to join/maintenance replies, empty routed reads, and four narrowly
+// limited to join/maintenance replies, empty routed reads, and narrowly
 // validated direct thermostat setting commands when the write gate is enabled.
 inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
   switch (command) {
@@ -117,6 +118,7 @@ inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
     case CTL_COOL_SETPOINT: return value >= 60 && value <= 90;
     case CTL_SYSTEM_MODE: return value <= 3;  // Off, Cool, Auto, Heat; backup heat intentionally excluded
     case CTL_FAN_MODE: return value <= 1;     // Auto or manual/On
+    case CTL_HUMIDIFICATION_SETPOINT: return value <= 100;  // experimental; 0 means disabled
     default: return false;
   }
 }
@@ -184,6 +186,7 @@ class Node {
   bool set_cool_setpoint(uint8_t value) { return queue_setting(CTL_COOL_SETPOINT, value); }
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
+  bool set_humidification_setpoint(uint8_t value) { return queue_setting(CTL_HUMIDIFICATION_SETPOINT, value); }
 
   void begin(int64_t now) {
     new_session();
@@ -488,11 +491,13 @@ class Node {
     PENDING_MODE = 1u << 0,
     PENDING_HEAT = 1u << 1,
     PENDING_COOL = 1u << 2,
-    PENDING_FAN = 1u << 3
+    PENDING_FAN = 1u << 3,
+    PENDING_HUMIDIFICATION = 1u << 4
   };
   std::atomic<bool> control_joined_{false};
   std::atomic<uint8_t> control_pending_{0};
-  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0};
+  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0},
+      pending_humidification_{0};
   std::deque<Out> outbox_;
   bool awaiting_ack_ = false; uint8_t awaiting_mt_ = 0; int tries_ = 0;
   bool tx_pending_ = false; int64_t tx_due_ = 0, tx_ref_us_ = 0; Out tx_;
@@ -565,6 +570,7 @@ class Node {
       case CTL_COOL_SETPOINT: bit = PENDING_COOL; slot = &pending_cool_; break;
       case CTL_SYSTEM_MODE: bit = PENDING_MODE; slot = &pending_mode_; break;
       case CTL_FAN_MODE: bit = PENDING_FAN; slot = &pending_fan_; break;
+      case CTL_HUMIDIFICATION_SETPOINT: bit = PENDING_HUMIDIFICATION; slot = &pending_humidification_; break;
       default: return false;
     }
     slot->store(value);
@@ -584,8 +590,10 @@ class Node {
       bit = PENDING_HEAT; command = CTL_HEAT_SETPOINT; value = pending_heat_.load();
     } else if (pending & PENDING_COOL) {
       bit = PENDING_COOL; command = CTL_COOL_SETPOINT; value = pending_cool_.load();
-    } else {
+    } else if (pending & PENDING_FAN) {
       bit = PENDING_FAN; command = CTL_FAN_MODE; value = pending_fan_.load();
+    } else {
+      bit = PENDING_HUMIDIFICATION; command = CTL_HUMIDIFICATION_SETPOINT; value = pending_humidification_.load();
     }
     const uint8_t remaining = uint8_t(pending & uint8_t(~bit));
     if (remaining) control_pending_.fetch_or(remaining);
@@ -907,6 +915,13 @@ inline bool set_cool_setpoint_f(float value) {
     return false;
   }
   return node().set_cool_setpoint(uint8_t(std::lround(value)));
+}
+inline bool set_humidification_setpoint_pct(float value) {
+  if (!std::isfinite(value) || value < 0 || value > 100 || std::fabs(value - std::round(value)) > 0.01f) {
+    ESP_LOGW(TAG, "humidification target rejected: expected a whole percentage from 0 to 100 (0 disables)");
+    return false;
+  }
+  return node().set_humidification_setpoint(uint8_t(std::lround(value)));
 }
 inline bool set_system_mode(uint8_t value) { return node().set_system_mode(value); }
 inline bool set_fan_mode(uint8_t value) { return node().set_fan_mode(value); }

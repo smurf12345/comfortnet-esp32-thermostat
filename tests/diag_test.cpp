@@ -168,7 +168,16 @@ static void test_allow_list() {
   setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
                         ctd::CTL_FAN_MODE, 0, 1);
   CHECK(ctd::allowed_out(setting_out, true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x5E, 0, 40), true));
+  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                        ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 55);
+  CHECK(ctd::allowed_out(setting_out, true));
+  CHECK(ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 0), true));
+  CHECK(ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 100), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
+                                 ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 101), true));
+  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x5E, 0, 101), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x64, 0, 60), true));
   CHECK(!ctd::allowed_out(setting(0xFF, ctd::NODE_TYPE, 0, 0, 0, ctd::CTL_HEAT_SETPOINT, 0, 68), true));
   CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 1, 0x01, 0,
@@ -295,6 +304,7 @@ static void test_thermostat_settings() {
     else if (command == ctd::CTL_COOL_SETPOINT) queued = b.nd.set_cool_setpoint(value);
     else if (command == ctd::CTL_SYSTEM_MODE) queued = b.nd.set_system_mode(value);
     else if (command == ctd::CTL_FAN_MODE) queued = b.nd.set_fan_mode(value);
+    else if (command == ctd::CTL_HUMIDIFICATION_SETPOINT) queued = b.nd.set_humidification_setpoint(value);
     CHECK(queued);
     b.poll(0x03); b.run(300);  // ACK the poll; setting waits in the node's response queue
     b.poll(0x03); b.run(300);  // coordinator polls again; the setting is sent
@@ -315,9 +325,12 @@ static void test_thermostat_settings() {
   send_setting(ctd::CTL_COOL_SETPOINT, 73);
   send_setting(ctd::CTL_SYSTEM_MODE, 3);
   send_setting(ctd::CTL_FAN_MODE, 1);
+  send_setting(ctd::CTL_HUMIDIFICATION_SETPOINT, 55);
+  send_setting(ctd::CTL_HUMIDIFICATION_SETPOINT, 0);
 
   b.nd.set_controls_enabled(false);
   CHECK(!b.nd.set_fan_mode(0));
+  CHECK(!b.nd.set_humidification_setpoint(50));
   CHECK(b.nd.outbox_size() == 0);
   printf("thermostat settings ok\n");
 }
@@ -514,6 +527,20 @@ static void test_monitor_hint() {
   printf("monitor hint ok\n");
 }
 
+static void test_humidification_status() {
+  cn::Monitor monitor;
+  std::vector<uint8_t> status(33, 0);
+  status[1] = 31;
+  status[2 + 5] = 45;  // MDI byte 5: humidification target percentage
+  monitor.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, status, 9000000));
+  CHECK(monitor.stat_humidification_sp == 45);
+
+  status[2 + 5] = 0;  // zero reports "Not Enabled"
+  monitor.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, status, 10000000));
+  CHECK(monitor.stat_humidification_sp == 0);
+  printf("humidification status ok\n");
+}
+
 int main() {
   test_allow_list();
   test_captured_frames();
@@ -523,5 +550,6 @@ int main() {
   test_requests();
   test_join_backoff();
   test_monitor_hint();
+  test_humidification_status();
   printf("DIAG_OK\n");
 }

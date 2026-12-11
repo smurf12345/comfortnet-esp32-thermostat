@@ -78,10 +78,11 @@ network-layer frames carry node type `A5`, "network coordinator"):
 `components/comfortnet_diag` uses this to join as node type `1E` (Diagnostic Device; `1D` is Gateway)
 asks the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`, and reads its configuration
 with message type `01` on the same route. The thermostat's status reply (`82`, node type `01`) carries
-working setpoint at MDI offset 6, display temperature at offsets 7–8, heat/cool setpoints at offsets
-9/10, clock hour/minute at offsets 12/13, and room humidity at offset 28, after the 2-byte reply
-header. Thus, for the captured `00 1F ...` payload, raw bytes `p[9..10]` are the display-temperature
-candidate; `p[14..15]` are clock hour/minute, not temperature.
+humidification target at MDI offset 5 (`0` means "Not Enabled"), working setpoint at MDI offset 6,
+display temperature at offsets 7–8, heat/cool setpoints at offsets 9/10, clock hour/minute at offsets
+12/13, and room humidity at offset 28, after the 2-byte reply header. Thus, for the captured
+`00 1F ...` payload, raw bytes `p[9..10]` are the display-temperature candidate; `p[14..15]` are
+clock hour/minute, not temperature.
 
 The thermostat configuration reply (`81`) reports the display unit in bit 5 of MDI byte 10
 (`1` = Fahrenheit, `0` = Celsius), matching `ThermostatMDI.scale` in
@@ -103,8 +104,8 @@ interpretation to setting commands.
 The upstream `kdschlosser/ClimateTalk` code defines these command IDs and the encoders for heat/cool
 setpoints, system switch, and fan-key selection in
 [commands.py](https://github.com/kdschlosser/ClimateTalk/blob/master/climatetalk/commands.py). Its
-`ThermostatMDI` sends setting packets to the thermostat address. The diagnostic node implements only
-these four commands, with a separate write-enable switch that is OFF by default:
+`ThermostatMDI` sends setting packets to the thermostat address. The diagnostic node implements these four established commands and the experimental
+humidification target below, with a separate write-enable switch that is OFF by default:
 
 | Payload command | Meaning | Data byte |
 |---|---|---|
@@ -112,6 +113,7 @@ these four commands, with a separate write-enable switch that is OFF by default:
 | `02 00` | Cool setpoint | Fahrenheit degree, whole number |
 | `05 00` | System switch | Off `00`, Cool `01`, Auto `02`, Heat `03` |
 | `07 00` | Fan key selection | Auto `00`, On/manual `01` |
+| `5E 00` | Humidification target (experimental) | `0..100`; `0` means disabled |
 
 For these encoders, payload bytes 0–1 are the little-endian command ID, byte 2 is reserved (`00`),
 and byte 3 is the setting value. Example: a 68 °F heat setpoint is
@@ -124,8 +126,11 @@ Example request with the diagnostic node at address `03`:
 `01 03 02 00 00 00 1E 03 20 04 01 00 00 44` (checksum omitted).
 
 The upstream repository defines humidification setpoint command `5E`, but its
-`HumidificationSetPointModify` class has no value encoder. The diagnostic node therefore does not
-send `5E`; that command remains blocked until its payload is confirmed.
+`HumidificationSetPointModify` class has no value encoder. The diagnostic node's experimental
+control assumes the fourth payload byte is an integer target percentage and that `0` disables
+humidification, based on the observed status MDI byte 5. This encoding still needs confirmation on
+the equipment. It is included in the existing default-off write gate and is bounded to `0..100`.
+The separate `5A` configuration command remains blocked because the HUM bit positions are unconfirmed.
 
 ### Equipment demands
 
