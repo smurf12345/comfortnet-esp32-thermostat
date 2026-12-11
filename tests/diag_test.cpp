@@ -541,10 +541,38 @@ static void test_user_menu_decode() {
   monitor.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x05, 0xC1, 0x20, payload, 10000000));
   CHECK(monitor.heat_pump_user_menu_us == 10000000);
   CHECK(monitor.heat_pump_user_menu.find("DEHUM") != std::string::npos);
-  CHECK(monitor.heat_pump_user_menu.find("[SELECTED]") != std::string::npos);
-  CHECK(monitor.heat_pump_user_menu.find("[CONCAT-EDIT]") != std::string::npos);
-  CHECK(monitor.user_menus[0x05].find("DEHUM") != std::string::npos);
+  CHECK(monitor.heat_pump_user_menu.find("[selected]") != std::string::npos);
+  CHECK(monitor.heat_pump_user_menu.find("[editable concat]") != std::string::npos);
+  const auto menu_key = std::make_tuple(uint8_t(0x05), uint8_t(0x06), uint8_t(0), uint16_t(0));
+  CHECK(monitor.user_menus[menu_key].find("DEHUM") != std::string::npos);
+  monitor.self_addr = 0x02;
+  monitor.self_req_type = 0x03;
+  monitor.on_frame(mk(0x02, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0xC1, 0x20, payload, 11000000));
+  CHECK(monitor.user_menus[menu_key].find("DEHUM") != std::string::npos);
+  CHECK(monitor.user_menus.find(std::make_tuple(uint8_t(0x03), uint8_t(0x06), uint8_t(0), uint16_t(0))) ==
+        monitor.user_menus.end());
   printf("user menu decode ok\n");
+}
+
+static void test_user_menu_fetch_expands_titles() {
+  Bus b;
+  b.nd.enabled = true;
+  CHECK(b.join(0x03) == 0x03);
+  CHECK(b.nd.request_user_menu(0x02, 0x00));
+  b.run(1);
+  b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0x41 && b.last().d[10] == 0x01 && b.last().d[11] == 0x00);
+  b.coord_ack(0x03, 0x02, 0x05, 0x00, 0x41); b.run(100);
+
+  const std::vector<uint8_t> titles = {
+      0x01, 0x00, 0x00, 0x00, 0x00, 0xF0,
+      0xB6, 'C', 'O', 'N', 'F', 'I', 'G', 0xB7,
+      0xB6, 'D', 'I', 'A', 'G', 0xB7};
+  b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x02, 0xC1, 0x20, titles, b.now));
+  b.run(300);
+  b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0x41 && b.last().d[10] == 0x01 && b.last().d[11] == 0x01);
+  printf("user menu fetch expansion ok\n");
 }
 
 static void test_humidification_status() {
@@ -571,6 +599,7 @@ int main() {
   test_join_backoff();
   test_monitor_hint();
   test_user_menu_decode();
+  test_user_menu_fetch_expands_titles();
   test_humidification_status();
   printf("DIAG_OK\n");
 }

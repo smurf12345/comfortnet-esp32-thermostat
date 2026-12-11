@@ -787,8 +787,12 @@ text_sensor:
           default: break;
         }
       }
-      auto it = cn::monitor().user_menus.find(target);
-      if (it == cn::monitor().user_menus.end()) return {};
+      const float main_value = id(user_menu_main).state;
+      if (!std::isfinite(main_value) || main_value < 0 || main_value > 10) return {};
+      const uint8_t main = uint8_t(std::lround(main_value));
+      auto &menus = cn::monitor().user_menus;
+      auto it = menus.find(std::make_tuple(target, main, uint8_t(0), uint16_t(0)));
+      if (it == menus.end()) return {};
       return it->second;
   # "off (listening only)" / "answering discovery" / "joined as 03" ...
   - platform: template

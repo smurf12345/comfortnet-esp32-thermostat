@@ -29,6 +29,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifndef CN_NATIVE_TEST
@@ -228,7 +229,7 @@ class Monitor {
   int64_t stat_status_us = 0;
   uint8_t stat_system_mode = 0xFF, stat_fan_setting = 0xFF;
   std::string heat_pump_user_menu = "";
-  std::map<uint8_t, std::string> user_menus;
+  std::map<std::tuple<uint8_t, uint8_t, uint8_t, uint16_t>, std::string> user_menus;
   int64_t heat_pump_user_menu_us = 0;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
@@ -366,7 +367,20 @@ class Monitor {
     if ((mt == 0x03 || mt == 0x83) && plen >= 4) describe_control(src, dst, mt, p, plen);
     // A reply addressed to our own bus node answers the node type that node asked
     // about, whatever source type the relaying coordinator stamps on the frame.
-    const uint8_t nt = (self_addr && dst == self_addr && self_req_type) ? self_req_type : f.d[6];
+    uint8_t nt = (self_addr && dst == self_addr && self_req_type) ? self_req_type : f.d[6];
+    if (mt == 0xC1) {
+      std::vector<uint8_t> menu_payload(p, p + plen);
+      if (dst != self_addr && src == 0xFF) {
+        // Direct response: remember the exact CTUM payload's originating node type.
+        user_menu_reply_types_[menu_payload] = f.d[6];
+        nt = f.d[6];
+      } else if (dst == self_addr) {
+        // Coordinator relay: match the payload to the direct reply, not the
+        // potentially newer menu target request that may already be queued.
+        auto menu_it = user_menu_reply_types_.find(menu_payload);
+        if (menu_it != user_menu_reply_types_.end()) nt = menu_it->second;
+      }
+    }
     if (mt == 0x87) {
       char hx[32]; to_hex(p, plen < 8 ? plen : 8, hx, sizeof(hx));
       last_sensor_87 = std::string(wall) + " " + hx;
@@ -457,6 +471,7 @@ class Monitor {
     bool insert_new(uint8_t x) { if (bits[x]) return false; bits[x] = true; return true; }
   } seen_unknown_;
   std::map<uint32_t, std::vector<uint8_t>> last_payload_;
+  std::map<std::vector<uint8_t>, uint8_t> user_menu_reply_types_;
   bool poll_pending_ = false, ack_pending_ = false;
   uint8_t poll_addr_ = 0, ack_from_ = 0, ack_to_ = 0, ack_mt_ = 0;
   int64_t poll_end_us_ = 0, ack_end_us_ = 0, next_summary_us_ = 0;
@@ -586,35 +601,54 @@ class Monitor {
   void decode_user_menu(uint8_t nt, const uint8_t *p, uint8_t plen) {
     if (plen < 7 || p[0] != 0x01) return;
     heat_pump_user_menu_us = last_frame_us;
-    heat_pump_user_menu.clear();
-    char raw[768] = {};
-    size_t out = 0;
-    for (uint8_t i = 6; i < plen && out + 4 < sizeof(raw); ++i) {
-      uint8_t b = p[i];
+    std::string text;
+    for (uint8_t i = 6; i < plen; ++i) {
+      const uint8_t b = p[i];
       if (b >= 0x20 && b <= 0x7E) {
-        raw[out++] = char(b);
+        text.push_back(char(b));
+      } else if (b == 0xB6) {
+        text.push_back('\n');
+      } else if (b == 0xB7) {
+        text.push_back('\n');
+      } else if (b == 0xC2) {
+        text.append("\n  ");
+      } else if (b == 0xC3) {
+        text.push_back('\n');
+      } else if (b == 0xC5) {
+        text.append(" [refresh]");
       } else if (b == 0xE8) {
-        static const char tag[] = "[SELECTED]";
-        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+        text.append(" [selected]");
       } else if (b == 0xE5) {
-        static const char tag[] = "[CONCAT-EDIT]";
-        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+        text.append(" [editable concat]");
       } else if (b == 0xE1) {
-        static const char tag[] = "[EDIT]";
-        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+        text.append(" [editable]");
+      } else if (b == 0xE2) {
+        text.append(" [auto]");
+      } else if (b == 0xE6) {
+        text.append(" [auto advanced]");
+      } else if (b >= 0xD0 && b <= 0xDF) {
+        char tag[24];
+        snprintf(tag, sizeof(tag), " [refresh %u s]", unsigned(b - 0xD0));
+        text.append(tag);
       } else if (b == 0xE0) {
-        raw[out++] = ' ';
-      } else {
-        if (out + 6 >= sizeof(raw)) break;
-        out += snprintf(raw + out, sizeof(raw) - out, "<%02X>", b);
+        text.push_back(' ');
       }
     }
-    raw[out] = 0;
-    heat_pump_user_menu = raw;
-    user_menus[nt] = raw;
-    ESP_LOGI(TAG, "[%s] USER MENU node-type=%02X main=%u sub=%u offset=%u/%u bytes: %s",
+    while (!text.empty() && (text.front() == '\n' || text.front() == ' ')) text.erase(text.begin());
+    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+    size_t pos = 0;
+    while ((pos = text.find("\n\n", pos)) != std::string::npos) text.erase(pos, 1);
+    heat_pump_user_menu = text;
+    const uint16_t offset = uint16_t(p[3]) << 8 | p[4];
+    user_menus[std::make_tuple(nt, p[1], p[2], offset)] = text;
+    char raw[768];
+    to_hex(p, plen, raw, sizeof(raw));
+    ESP_LOGI(TAG, "[%s] USER MENU node-type=%02X main=%u sub=%u offset=%u max=%u decoded: %s",
              wall.c_str(), nt, unsigned(p[1]), unsigned(p[2]),
-             unsigned(uint16_t(p[3]) << 8 | p[4]), unsigned(p[5]), raw);
+             unsigned(offset), unsigned(p[5]), text.c_str());
+    ESP_LOGI(TAG, "[%s] USER MENU RAW node-type=%02X main=%u sub=%u offset=%u payload[%u]: %s",
+             wall.c_str(), nt, unsigned(p[1]), unsigned(p[2]), unsigned(offset),
+             unsigned(plen), raw);
   }
 
   // 0x82 status replies, dispatched on the originating node type (header byte 6).

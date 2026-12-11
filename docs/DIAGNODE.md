@@ -30,6 +30,19 @@ Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on t
 | Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the settings below |
 | User-menu fetch (`41`), wildcard or specific Main Menu | read-only; supports thermostat `01`, furnace `02`, air-handler `03`, and heat-pump `05` node types |
 
+**Fetch all user menus** requests the wildcard title list from each supported node type. For every
+returned title, the diagnostic node then requests Main Menus `01` through the count of titles found
+(up to the protocol's 10-menu limit). These reads are serialized with the other requests; a missing
+node may take up to 20 seconds to time out and does not pause thermostat polling.
+
+Each `C1` response is decoded and retained in RAM by node type, Main Menu, Sub Menu, and fetch offset.
+Select the target and Main Menu to view the retained decoded text in **Selected user menu**. The
+capture is not persistent across reboot. To save/share it, download the ESPHome log and include both
+`USER MENU ... decoded:` and `USER MENU RAW ...` lines; the raw line contains the complete response
+payload in hex and can be used to refine the parser. The firmware does not send menu-update (`42`)
+commands. The initial scan requests Sub Menu `00` at offset `0000`; if a device requires explicit
+follow-up offset/submenu requests, those are not automated yet.
+
 Every frame is checked against `allowed_out()` again immediately before transmission. For message `03`,
 the allow-list also requires the thermostat destination, this node's source type, the direct-send header,
 the exact four-byte command shape, and a valid value. Equipment demand commands and all other command
@@ -219,6 +232,9 @@ was switched OFF stays OFF.
 | numbers/selects **Thermostat: … command** | heat/cool setpoints, system/fan modes, and humidification target |
 | button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
 | button **Bus node: log summary** | one log line with all node counters |
+| button **Fetch all user menus** | fetch wildcard titles and then each numbered Main Menu |
+| select **User menu: target**, number **User menu: main menu**, button **Fetch selected user menu** | request one target's wildcard list (`0`) or a selected Main Menu (`1..10`) |
+| text sensor **Selected user menu** | decoded response retained for the selected target and Main Menu |
 | text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |
 | binary sensor **Bus node joined** | has an address and is being polled |
 | sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |

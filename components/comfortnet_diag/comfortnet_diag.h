@@ -239,8 +239,10 @@ class Node {
     const int64_t end = f.last_us;
     // The target's own answer to our request, on its way to the coordinator.
     if (req_pending_ && src != COORD && dst == COORD && cls == 0x20 && mt == (req_mt_ | 0x80) &&
-        f.d[6] == req_target_)
+        f.d[6] == req_target_) {
       req_overheard_ = true;
+      if (req_mt_ == 0x41) queue_user_menu_titles(p, n);
+    }
     // The thermostat's 0x83 confirms a direct setting command addressed to this node.
     if (state == State::ADDRESSED && src == THERMOSTAT_ADDR && dst == addr && sub == subnet &&
         cls == 0x20 && mt == 0x83 && f.d[6] == STAT_TYPE) {
@@ -340,6 +342,11 @@ class Node {
         break;
       case 0x81: case 0x82: case 0x87: case 0xC1:  // replies to our read-only requests
         if (req_pending_ && (mt & 0x7F) == req_mt_) {
+          if (req_mt_ == 0x41) {
+            if (mt != 0xC1 || n < 7 || p[0] != 0x01 ||
+                p[1] != req_user_menu_main_ || p[2] != 0x00) break;
+            queue_user_menu_titles(p, n);
+          }
           req_pending_ = false; req_failures_ = 0; ++st.request_replies;
           if (req_mt_ == 0x02) st.last_reply_us = end;
           if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
@@ -439,6 +446,8 @@ class Node {
                     "get user-menu level 1");
         queue_reply(o);
         req_pending_ = true; req_overheard_ = false; req_mt_ = 0x41; req_target_ = target_type;
+        req_user_menu_main_ = main_menu;
+        req_user_menu_titles_expanded_ = false;
         req_sent_us_ = INT64_MAX; ++st.requests_sent;
         next_req_us_ = now + 1000 * MS;
       }
@@ -549,16 +558,52 @@ class Node {
   int64_t wait_since_ = 0;
   uint8_t join_addr_ = 0, join_subnet_ = 0;
   bool req_pending_ = false, req_overheard_ = false; uint8_t req_mt_ = 0, req_target_ = 0;
+  uint8_t req_user_menu_main_ = 0;
+  bool req_user_menu_titles_expanded_ = false;
   int64_t req_sent_us_ = 0, next_req_us_ = 0, next_config_us_ = 0, paused_until_us_ = 0;
   int req_failures_ = 0;
   int join_failures_ = 0; int64_t join_paused_until_us_ = 0;
   bool echo_reported_ = false, unrelayed_reported_ = false, req_was_on_ = false;
   uint8_t seen_unhandled_[32] = {};
 
+  static uint8_t user_menu_title_count(const uint8_t *p, uint8_t n) {
+    uint8_t count = 0;
+    bool in_title = false, has_text = false;
+    for (uint8_t i = 6; i < n; ++i) {
+      if (p[i] == 0xB6) {
+        in_title = true;
+        has_text = false;
+      } else if (p[i] == 0xB7 && in_title) {
+        if (has_text && count < 10) ++count;
+        in_title = false;
+      } else if (in_title && p[i] >= 0x20 && p[i] <= 0x7E) {
+        has_text = true;
+      }
+    }
+    return count;
+  }
+
+  void queue_user_menu_titles(const uint8_t *p, uint8_t n) {
+    if (req_user_menu_main_ != 0 || req_user_menu_titles_expanded_ ||
+        n < 7 || p[0] != 0x01 || p[1] != 0x00 || p[2] != 0x00)
+      return;
+    const uint8_t count = user_menu_title_count(p, n);
+    for (uint8_t main = 1; main <= count; ++main)
+      pending_user_menu_targets_.push_back(uint16_t(req_target_) << 8 | main);
+    req_user_menu_titles_expanded_ = true;
+    ev('I', "user-menu title list for node type %02X contains %u Main Menus",
+       req_target_, count);
+  }
+
   // A request went unanswered (timeout, NAK or never ACKed). After a few in a
   // row, stop asking for a while instead of repeating it at full rate.
   void request_failed(int64_t now) {
     req_pending_ = false;
+    if (req_mt_ == 0x41) {
+      req_failures_ = 0;
+      if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
+      return;
+    }
     if (++req_failures_ < cfg.max_request_failures) return;
     req_failures_ = 0; ++st.request_pauses;
     next_req_us_ = paused_until_us_ = now + cfg.backoff_us;
