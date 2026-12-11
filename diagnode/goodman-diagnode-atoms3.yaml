@@ -189,6 +189,16 @@ switch:
 
 number:
   - platform: template
+    id: user_menu_main
+    name: "User menu: main menu"
+    icon: mdi:format-list-numbered
+    mode: box
+    min_value: 0
+    max_value: 10
+    step: 1
+    initial_value: 0
+    optimistic: true
+  - platform: template
     id: poll_interval
     name: "Bus node: poll interval"
     icon: mdi:timer-outline
@@ -239,6 +249,17 @@ number:
 
 select:
   - platform: template
+    id: user_menu_target
+    name: "User menu: target"
+    icon: mdi:server-network
+    optimistic: true
+    initial_option: "Furnace"
+    options:
+      - "Thermostat"
+      - "Furnace"
+      - "Air handler"
+      - "Heat pump"
+  - platform: template
     id: system_mode_write
     name: "Thermostat: system mode command"
     icon: mdi:hvac
@@ -287,6 +308,22 @@ text:
       - lambda: cn::monitor().mark(x);
 
 button:
+  - platform: template
+    name: "Fetch all user menus"
+    icon: mdi:book-open-page-variant
+    on_press:
+      - lambda: ctd::request_user_menus();
+  - platform: template
+    name: "Fetch selected user menu"
+    icon: mdi:book-open-page-variant
+    on_press:
+      - lambda: |-
+          uint8_t target = 0x02;
+          if (id(user_menu_target).state == "Thermostat") target = 0x01;
+          else if (id(user_menu_target).state == "Air handler") target = 0x03;
+          else if (id(user_menu_target).state == "Heat pump") target = 0x05;
+          const float main = id(user_menu_main).state;
+          ctd::request_user_menu(target, std::isfinite(main) ? uint8_t(std::lround(main)) : 0);
   - platform: template
     name: "Bus node: rejoin network"
     icon: mdi:lan-pending
@@ -727,6 +764,18 @@ binary_sensor:
       return cn::node_value(0x01, 6) > 0 && cn::node_value(0x01, 5) < 12.0f;
 
 text_sensor:
+  - platform: template
+    name: "Selected user menu"
+    icon: mdi:book-open-page-variant
+    update_interval: 5s
+    lambda: |-
+      uint8_t target = 0x02;
+      if (id(user_menu_target).state == "Thermostat") target = 0x01;
+      else if (id(user_menu_target).state == "Air handler") target = 0x03;
+      else if (id(user_menu_target).state == "Heat pump") target = 0x05;
+      auto it = cn::monitor().user_menus.find(target);
+      if (it == cn::monitor().user_menus.end()) return {};
+      return it->second;
   # "off (listening only)" / "answering discovery" / "joined as 03" ...
   - platform: template
     name: "Bus node status"

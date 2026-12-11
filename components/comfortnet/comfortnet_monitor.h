@@ -137,6 +137,7 @@ inline const char *mt_name(uint8_t mt) {
     case 0x1D: return "dma-read";
     case 0x1E: return "dma-motor";
     case 0x21: return "mfg-motor";
+    case 0x41: return "get-user-menu";
     case 0x79: return "discovery";
     case 0x7A: return "set-address";
     case 0x7B: return "get-node-id";
@@ -226,6 +227,9 @@ class Monitor {
   std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
   uint8_t stat_system_mode = 0xFF, stat_fan_setting = 0xFF;
+  std::string heat_pump_user_menu = "";
+  std::map<uint8_t, std::string> user_menus;
+  int64_t heat_pump_user_menu_us = 0;
   float stat_demand_pct = 0;        // thermostat's current heat/cool/backup demand
   std::string stat_mode = "idle";
   std::string wall = "--:--:--";
@@ -370,12 +374,13 @@ class Monitor {
     }
     if (mt == 0x82) decode_status(nt, p, plen);
     if (mt == 0x81) decode_config(nt, p, plen);
+    if (mt == 0xC1) decode_user_menu(nt, p, plen);
     if (mt == 0x8E) decode_ident(src, nt, p, plen);
     if (mt == 0x86) decode_diagnostics(src, p, plen);
     if (mt == 0x1D && plen >= 4) { dma_mdi_ = p[0]; dma_start_ = p[2]; }  // remembered for the 0x1E reply
     if (mt == 0x1E) decode_motor(p, plen);
     // Control, outdoor temperature and status are logged decoded above; raw-track everything else.
-    const bool decoded = (mt & 0x7F) == 0x03 || (mt == 0x87 && (nt == 0x02 || nt == 0x05)) ||
+    const bool decoded = (mt & 0x7F) == 0x03 || mt == 0xC1 || (mt == 0x87 && (nt == 0x02 || nt == 0x05)) ||
                          (mt == 0x82 && (nt == 0x01 || nt == 0x02 || nt == 0x03 || nt == 0x05)) ||
                          (mt == 0x81 && (nt == 0x01 || nt == 0x02)) ||
                          mt == 0x8E || mt == 0x86 || mt == 0x1E;
@@ -576,6 +581,40 @@ class Monitor {
       const int64_t d = last_frame_us - flag_since_[name];
       ESP_LOGW(TAG, "[%s] ***** %s ENDED after %lu s *****", wall.c_str(), name, (unsigned long)(d / 1000000));
     }
+  }
+
+  void decode_user_menu(uint8_t nt, const uint8_t *p, uint8_t plen) {
+    if (plen < 7 || p[0] != 0x01) return;
+    heat_pump_user_menu_us = last_frame_us;
+    heat_pump_user_menu.clear();
+    char raw[768] = {};
+    size_t out = 0;
+    for (uint8_t i = 6; i < plen && out + 4 < sizeof(raw); ++i) {
+      uint8_t b = p[i];
+      if (b >= 0x20 && b <= 0x7E) {
+        raw[out++] = char(b);
+      } else if (b == 0xE8) {
+        static const char tag[] = "[SELECTED]";
+        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+      } else if (b == 0xE5) {
+        static const char tag[] = "[CONCAT-EDIT]";
+        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+      } else if (b == 0xE1) {
+        static const char tag[] = "[EDIT]";
+        for (const char *c = tag; *c; ++c) { if (out + 1 >= sizeof(raw)) break; raw[out++] = *c; }
+      } else if (b == 0xE0) {
+        raw[out++] = ' ';
+      } else {
+        if (out + 6 >= sizeof(raw)) break;
+        out += snprintf(raw + out, sizeof(raw) - out, "<%02X>", b);
+      }
+    }
+    raw[out] = 0;
+    heat_pump_user_menu = raw;
+    user_menus[nt] = raw;
+    ESP_LOGI(TAG, "[%s] USER MENU node-type=%02X main=%u sub=%u offset=%u/%u bytes: %s",
+             wall.c_str(), nt, unsigned(p[1]), unsigned(p[2]),
+             unsigned(uint16_t(p[3]) << 8 | p[4]), unsigned(p[5]), raw);
   }
 
   // 0x82 status replies, dispatched on the originating node type (header byte 6).

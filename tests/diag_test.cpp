@@ -140,6 +140,11 @@ static void test_allow_list() {
       Out o; ctd::build(o, 0xFF, 3, 2, c[1], c[2], 0, 0x03, 0x20, q, c[0] == 0x66 ? 5 : 4, "ctl");
       CHECK(!ctd::allowed_out(o));
     }
+  const uint8_t menu_q[6] = {0x01, 0x00, 0x00, 0x00, 0x00, 0xF0};
+  Out menu; ctd::build(menu, ctd::COORD, 3, 2, 0x02, 0x05, 0x00, 0x41, 0x20, menu_q, sizeof(menu_q), "menu");
+  CHECK(ctd::allowed_out(menu));
+  menu.d[11] = 0x06;
+  CHECK(!ctd::allowed_out(menu));
   const auto setting = [](uint8_t dst, uint8_t src_type, uint8_t b3, uint8_t b4, uint8_t b5,
                           uint8_t command, uint8_t reserved, uint8_t value, uint8_t length = 4) {
     const uint8_t p[4] = {command, reserved, 0x00, value};
@@ -527,6 +532,21 @@ static void test_monitor_hint() {
   printf("monitor hint ok\n");
 }
 
+static void test_user_menu_decode() {
+  cn::Monitor monitor;
+  std::vector<uint8_t> payload = {0x01, 0x06, 0x00, 0x00, 0x00, 0xF0,
+                                  0xB6, 0x53, 0x45, 0x54, 0x55, 0x50, 0xB7,
+                                  0xC2, 0xE5, 0x44, 0x45, 0x48, 0x55, 0x4D,
+                                  0xE8, 0x4F, 0x4E, 0xE0, 0x4F, 0x46, 0x46, 0xC3};
+  monitor.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x05, 0xC1, 0x20, payload, 10000000));
+  CHECK(monitor.heat_pump_user_menu_us == 10000000);
+  CHECK(monitor.heat_pump_user_menu.find("DEHUM") != std::string::npos);
+  CHECK(monitor.heat_pump_user_menu.find("[SELECTED]") != std::string::npos);
+  CHECK(monitor.heat_pump_user_menu.find("[CONCAT-EDIT]") != std::string::npos);
+  CHECK(monitor.user_menus[0x05].find("DEHUM") != std::string::npos);
+  printf("user menu decode ok\n");
+}
+
 static void test_humidification_status() {
   cn::Monitor monitor;
   std::vector<uint8_t> status(33, 0);
@@ -550,6 +570,7 @@ int main() {
   test_requests();
   test_join_backoff();
   test_monitor_hint();
+  test_user_menu_decode();
   test_humidification_status();
   printf("DIAG_OK\n");
 }

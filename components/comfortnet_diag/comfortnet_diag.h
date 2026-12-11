@@ -106,7 +106,7 @@ inline uint16_t build(Out &o, uint8_t dst, uint8_t src, uint8_t subnet, uint8_t 
 }
 
 inline bool is_request(const Out &o) {
-  return o.d[8] == 0x20 && (o.d[7] == 0x01 || o.d[7] == 0x02 || o.d[7] == 0x07);
+  return o.d[8] == 0x20 && (o.d[7] == 0x01 || o.d[7] == 0x02 || o.d[7] == 0x07 || o.d[7] == 0x41);
 }
 
 // Outgoing allow-list. ACKs (class A0) are always allowed. Data frames are
@@ -132,6 +132,13 @@ inline bool allowed_out(const Out &o, bool controls_enabled = false) {
       return true;
     case 0x01: case 0x02: case 0x07:                                    // get-config / get-status / get-sensor
       return o.d[0] == COORD && o.d[9] == 0;
+    case 0x41: {                                                            // read-only user-menu fetch
+      return o.d[0] == COORD && o.d[2] == 0x02 && o.d[3] == 0x02 &&
+             (o.d[4] == 0x01 || o.d[4] == 0x02 || o.d[4] == 0x03 || o.d[4] == 0x05) && o.d[5] == 0x00 && o.d[6] == NODE_TYPE &&
+             o.d[9] == 6 &&
+             o.d[10] == 0x01 && o.d[11] <= 0x0A && o.d[12] == 0x00 &&
+             o.d[13] == 0x00 && o.d[14] == 0x00 && o.d[15] == 0xF0;
+    }
     case 0x03: {  // direct thermostat setting command; payload is command LE, reserved, value
       return controls_enabled && o.len == 16 && o.d[0] == THERMOSTAT_ADDR && o.d[1] != 0 &&
              o.d[1] != THERMOSTAT_ADDR && o.d[2] != 0 && o.d[3] == 0 && o.d[4] == 0 && o.d[5] == 0 &&
@@ -167,6 +174,8 @@ class Node {
   std::atomic<bool> controls_enabled{false};   // OFF = no thermostat setting commands
   std::atomic<bool> rejoin_request{false};     // set from the main loop; handled in tick()
   std::atomic<uint32_t> request_every_s{60};   // thermostat status poll interval
+  std::atomic<bool> user_menu_fetch_pending{false};
+  std::deque<uint16_t> pending_user_menu_targets_;
   void (*event_fn)(char level, const char *msg) = nullptr;
   uint32_t (*rand_fn)() = nullptr;
 
@@ -187,6 +196,23 @@ class Node {
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
   bool set_humidification_setpoint(uint8_t value) { return queue_setting(CTL_HUMIDIFICATION_SETPOINT, value); }
+  bool request_user_menu(uint8_t target_type, uint8_t main_menu) {
+    if (!enabled.load() || state != State::ADDRESSED || req_pending_ || !outbox_.empty()) return false;
+    if (target_type != 0x01 && target_type != 0x02 && target_type != 0x03 && target_type != 0x05) return false;
+    if (main_menu > 0x0A) return false;
+    pending_user_menu_targets_.push_back(uint16_t(target_type) << 8 | main_menu);
+    user_menu_fetch_pending.store(true);
+    return true;
+  }
+  bool request_user_menus() {
+    if (!enabled.load() || state != State::ADDRESSED) return false;
+    // 01 thermostat, 02 furnace/coordinator, 03 air handler, 05 heat pump.
+    // Absent node types are routed away and simply time out; no write is sent.
+    static const uint8_t types[4] = {0x02, 0x01, 0x03, 0x05};
+    for (uint8_t type : types) pending_user_menu_targets_.push_back(uint16_t(type) << 8);
+    user_menu_fetch_pending.store(true);
+    return true;
+  }
 
   void begin(int64_t now) {
     new_session();
@@ -312,10 +338,11 @@ class Node {
         build(r, COORD, addr, subnet, f.d[3], f.d[4], f.d[5], 0xFD, 0x20, p, n, "sector echo");
         queue_reply(r);
         break;
-      case 0x81: case 0x82: case 0x87:  // replies to our read-only requests
+      case 0x81: case 0x82: case 0x87: case 0xC1:  // replies to our read-only requests
         if (req_pending_ && (mt & 0x7F) == req_mt_) {
           req_pending_ = false; req_failures_ = 0; ++st.request_replies;
           if (req_mt_ == 0x02) st.last_reply_us = end;
+          if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
         }
         break;
       case 0x83:  // coordinator-relayed thermostat setting reply
@@ -375,6 +402,7 @@ class Node {
     if (state == State::ADDRESSED) {
       if (req_pending_ && req_sent_us_ != INT64_MAX && now - req_sent_us_ > cfg.request_timeout_us) {
         req_pending_ = false;
+        if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
         if (req_overheard_) {
           // The thermostat answered on the bus (the monitor decoded it) but the
           // coordinator did not pass the answer on to us. Good enough.
@@ -400,6 +428,20 @@ class Node {
       req_was_on_ = req_on;
       if (controls_enabled.load() && !req_pending_ && outbox_.empty())
         queue_pending_setting();
+      if (user_menu_fetch_pending.exchange(false) && !req_pending_ && outbox_.empty()) {
+        if (pending_user_menu_targets_.empty()) return;
+        const uint16_t menu_request = pending_user_menu_targets_.front();
+        pending_user_menu_targets_.pop_front();
+        const uint8_t target_type = uint8_t(menu_request >> 8);
+        const uint8_t main_menu = uint8_t(menu_request & 0xFF);
+        const uint8_t payload[6] = {0x01, main_menu, 0x00, 0x00, 0x00, 0xF0};
+        Out o; build(o, COORD, addr, subnet, 0x02, target_type, 0x00, 0x41, 0x20, payload, sizeof(payload),
+                    "get user-menu level 1");
+        queue_reply(o);
+        req_pending_ = true; req_overheard_ = false; req_mt_ = 0x41; req_target_ = target_type;
+        req_sent_us_ = INT64_MAX; ++st.requests_sent;
+        next_req_us_ = now + 1000 * MS;
+      }
       if (req_on && !req_pending_ && outbox_.empty() && now >= next_req_us_) {
         const bool config_due = now >= next_config_us_;
         const uint8_t mt = config_due ? 0x01 : 0x02;
@@ -925,6 +967,10 @@ inline bool set_humidification_setpoint_pct(float value) {
 }
 inline bool set_system_mode(uint8_t value) { return node().set_system_mode(value); }
 inline bool set_fan_mode(uint8_t value) { return node().set_fan_mode(value); }
+inline bool request_user_menus() { return node().request_user_menus(); }
+inline bool request_user_menu(uint8_t target_type, uint8_t main_menu) {
+  return node().request_user_menu(target_type, main_menu);
+}
 inline void set_poll_interval_s(float s) {
   if (std::isnan(s)) return;
   node().request_every_s.store(s < 15 ? 15u : s > 3600 ? 3600u : uint32_t(s));

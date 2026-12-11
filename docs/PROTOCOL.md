@@ -259,7 +259,11 @@ CL OFF : [30] 60 90 120
 DEHUM  : [ON] OFF
 ```
 
-This firmware never writes equipment menus. Reading them is safe.
+This firmware supports read-only wildcard and specific-Main-Menu fetches for node types
+`01`, `02`, `03`, and `05`. The wildcard level-1 fetch is `41` with payload
+`01 00 00 00 00 F0`; a specific Main Menu replaces the second byte with `01..0A`.
+It does not send `42`; menu writes
+remain disabled until selected menu values, child indexes, and confirmation behavior are verified.
 
 ## Behaviour without a thermostat
 

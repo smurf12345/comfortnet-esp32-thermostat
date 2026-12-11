@@ -28,6 +28,7 @@ Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on t
 | Node ID (`FB`), node list echo (`94`), `85`, shared-data echo (`FD`) | only as answers to the coordinator's questions |
 | Get status (`02`), empty payload, to the coordinator, routed to node type `01` | once per poll interval, only with the poll switch ON |
 | Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the settings below |
+| User-menu fetch (`41`), wildcard or specific Main Menu | read-only; supports thermostat `01`, furnace `02`, air-handler `03`, and heat-pump `05` node types |
 
 Every frame is checked against `allowed_out()` again immediately before transmission. For message `03`,
 the allow-list also requires the thermostat destination, this node's source type, the direct-send header,
