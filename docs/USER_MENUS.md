@@ -150,7 +150,8 @@ identification data below and should not be used as device identity.
 This is the furnace identification page at **Menu > ComfortNet User Menu > Indoor Unit >
 Identification**. The diagnostic node requests furnace node type `02`, Main Menu `3`, Sub Menu `0`;
 the `MOD NUM`, `SER NUM`, and `SOFTWARE` menu values are exposed as separate Home Assistant text
-entities.
+entities. Some received frames report node type `01` for this page; both `01` and `02` responses are
+recognized by the identification parser.
 
 | Sub | Decoded content |
 |---:|---|

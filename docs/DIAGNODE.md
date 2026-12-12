@@ -57,7 +57,9 @@ Its `MOD NUM`, `SER NUM`, and `SOFTWARE` values populate the separate **Indoor u
 **Indoor unit menu serial number**, and **Indoor unit menu software version** entities. These are
 empty until a menu response arrives and retain the latest values in RAM until another response or
 reboot. They are separate from the indoor-unit identity entities populated by the `0x8E`
-identification response.
+identification response. Some captures label this returned page as node type `01`; the menu decoder
+accepts either `01` or `02` for this identification page so the parsed values still populate the
+entities.
 
 **Menu > ComfortNet User Menu > Indoor Unit > Set-Up** is furnace node type `02`, Main Menu `4`,
 Sub Menu `0`. **Fetch indoor unit set-up** requests that page read-only. Four template Select

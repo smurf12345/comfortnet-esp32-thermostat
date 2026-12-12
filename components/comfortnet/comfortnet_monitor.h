@@ -706,7 +706,7 @@ class Monitor {
     heat_pump_user_menu = text;
     const uint16_t offset = uint16_t(p[3]) << 8 | p[4];
     user_menus[std::make_tuple(nt, p[1], p[2], offset)] = text;
-    if (nt == 0x02 && p[1] == 0x03 && p[2] == 0x00) {
+    if ((nt == 0x01 || nt == 0x02) && p[1] == 0x03 && p[2] == 0x00) {
       indoor_menu_model_number = user_menu_field(text, "MOD NUM");
       indoor_menu_serial_number = user_menu_field(text, "SER NUM");
       indoor_menu_software_version = user_menu_field(text, "SOFTWARE");

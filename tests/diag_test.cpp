@@ -582,6 +582,12 @@ static void test_user_menu_decode() {
   CHECK(identity.indoor_menu_serial_number == "1612036387");
   CHECK(identity.indoor_menu_software_version == "1.07");
 
+  cn::Monitor identity_type_01;
+  identity_type_01.on_frame(mk(0xFF, 0x01, 0x02, 0x02, 0x1E, 0x00, 0x01, 0xC1, 0x20, identification, 13500000));
+  CHECK(identity_type_01.indoor_menu_model_number == "AMVM971205DNAA");
+  CHECK(identity_type_01.indoor_menu_serial_number == "1612036387");
+  CHECK(identity_type_01.indoor_menu_software_version == "1.07");
+
   cn::Monitor setup;
   const std::vector<uint8_t> setup_menu = {
       0x01, 0x04, 0x00, 0x00, 0x00, 0xF0,
