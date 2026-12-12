@@ -123,6 +123,10 @@ Submenus 4-10 look like diagnostic data despite being requested under Main 1
 
 ### Main 2: DIAG
 
+This is the **Menu > ComfortNet User Menu > Indoor Unit > Diagnostics** page. It is
+furnace node type `02`, Main Menu `2`, Sub Menu `0`; the **Fetch indoor diagnostic faults**
+button requests this target and its Home Assistant entity displays the returned page.
+
 | Sub | Decoded content |
 |---:|---|
 | 0 | Title `DIAG`; six fault rows and a `CLR NO YES` group |
@@ -259,10 +263,8 @@ capture does not explain what `N_TYPE`, `CH1`, or these `MM`/`SM` labels mean.
 
 ### Main 2: TSTAT MENU 2
 
-The thermostat's physical menu path is **Menu > ComfortNet User Menu > Indoor Unit >
-Diagnostics**. In the captured menu data this is Main Menu `2`, Sub Menu `0`; the
-diagnostic-node firmware can fetch it with **Fetch indoor diagnostic faults** and
-exposes the latest decoded page as **Indoor unit diagnostic faults** in Home Assistant.
+This is the thermostat's own Main Menu `2` and is distinct from furnace node type `02`
+Main Menu `2: DIAG` above. The latter is the Indoor Unit > Diagnostics page.
 
 | Sub | Decoded content |
 |---:|---|

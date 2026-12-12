@@ -44,8 +44,8 @@ reboot. To save/share it, download the ESPHome log and include both `USER MENU .
 to refine the parser. Offset-based pagination is not automated. The firmware does not send menu-update
 (`42`) commands.
 
-The thermostat's **Menu > ComfortNet User Menu > Indoor Unit > Diagnostics** screen is thermostat
-node type `01`, Main Menu `2`, Sub Menu `0`. **Fetch indoor diagnostic faults** requests that page
+The **Menu > ComfortNet User Menu > Indoor Unit > Diagnostics** screen is furnace
+node type `02`, Main Menu `2`, Sub Menu `0`. **Fetch indoor diagnostic faults** requests that page
 read-only on demand; its latest decoded response appears in **Indoor unit diagnostic faults**. The
 response includes the six fault entries and a clear option, but the diagnostic node does not select
 or send that option. The entity is empty until a response arrives and the latest response is retained
@@ -273,7 +273,7 @@ was switched OFF stays OFF.
 | button **Fetch all user menus** | fetch wildcard titles and then each numbered Main Menu/Sub Menu |
 | select **User menu: target**, numbers **User menu: main menu / sub menu**, button **Fetch selected user menu** | request one target's wildcard list (`main=0`, `sub=0`) or a selected Main Menu/Sub Menu (`1..10`) |
 | text sensor **Selected user menu** | decoded response retained for the selected target, Main Menu, and Sub Menu |
-| button **Fetch indoor diagnostic faults**, text sensor **Indoor unit diagnostic faults** | fetch thermostat menu `01/2/0` on demand and show its latest decoded fault entries |
+| button **Fetch indoor diagnostic faults**, text sensor **Indoor unit diagnostic faults** | fetch furnace menu `02/2/0` on demand and show its latest decoded fault entries |
 | button **Fetch indoor unit identification** | fetch furnace menu `02/3/0` on demand |
 | text sensors **Indoor unit menu model number / serial number / software version** | separate values parsed from furnace menu `02/3/0`; distinct from `0x8E` identity |
 | button **Fetch indoor unit set-up** | fetch furnace menu `02/4/0` on demand |

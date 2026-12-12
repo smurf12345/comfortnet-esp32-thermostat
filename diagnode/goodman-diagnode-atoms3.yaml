@@ -496,7 +496,7 @@ button:
     icon: mdi:history
     on_press:
       - lambda: |-
-          if (!ctd::request_user_menu(0x01, 0x02, 0x00))
+          if (!ctd::request_user_menu(0x02, 0x02, 0x00))
             ESP_LOGW("diag", "indoor diagnostics fetch rejected: join the bus node and let any current request finish");
   - platform: template
     name: "Fetch indoor unit identification"
@@ -1009,7 +1009,7 @@ text_sensor:
     update_interval: 5s
     lambda: |-
       auto &menus = cn::monitor().user_menus;
-      auto it = menus.find(std::make_tuple(uint8_t(0x01), uint8_t(0x02), uint8_t(0x00), uint16_t(0)));
+      auto it = menus.find(std::make_tuple(uint8_t(0x02), uint8_t(0x02), uint8_t(0x00), uint16_t(0)));
       if (it == menus.end() || it->second.empty()) return {};
       return it->second;
   - platform: template

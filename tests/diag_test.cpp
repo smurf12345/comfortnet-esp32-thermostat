@@ -562,14 +562,14 @@ static void test_user_menu_decode() {
   CHECK(monitor.user_menus.find(std::make_tuple(uint8_t(0x03), uint8_t(0x06), uint8_t(0), uint16_t(0))) ==
         monitor.user_menus.end());
 
-  cn::Monitor thermostat;
+  cn::Monitor indoor;
   const std::vector<uint8_t> diagnostics = {
       0x01, 0x02, 0x00, 0x00, 0x00, 0xF0, 0xC2, 0xE2,
       'F', 'A', 'U', 'L', 'T', ' ', '1', ' ', 'B', '4',
       ' ', ' ', 'M', 'O', 'T', 'O', 'R', ' ', 'T', 'R', 'I', 'P', 'S', 0xC3};
-  thermostat.on_frame(mk(0xFF, 0x01, 0x02, 0x02, 0x1E, 0x00, 0x01, 0xC1, 0x20, diagnostics, 12000000));
-  const auto diagnostic_key = std::make_tuple(uint8_t(0x01), uint8_t(0x02), uint8_t(0), uint16_t(0));
-  CHECK(thermostat.user_menus[diagnostic_key].find("FAULT 1 B4  MOTOR TRIPS") != std::string::npos);
+  indoor.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, diagnostics, 12000000));
+  const auto diagnostic_key = std::make_tuple(uint8_t(0x02), uint8_t(0x02), uint8_t(0), uint16_t(0));
+  CHECK(indoor.user_menus[diagnostic_key].find("FAULT 1 B4  MOTOR TRIPS") != std::string::npos);
 
   cn::Monitor identity;
   const std::vector<uint8_t> identification = {
@@ -673,6 +673,14 @@ static void test_user_menu_fetch_expands_titles() {
                                                0xB6, 'T', 'S', 'T', 'A', 'T', 0xB7};
   specific.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x05, 0x00, 0x01, 0xC1, 0x20, direct_submenu, specific.now));
   CHECK(specific.nd.st.request_replies == 1 && specific.nd.st.request_timeouts == 0);
+
+  Bus diagnostics;
+  diagnostics.nd.enabled = true;
+  CHECK(diagnostics.join(0x03) == 0x03);
+  CHECK(diagnostics.nd.request_user_menu(0x02, 0x02, 0x00));
+  diagnostics.run(1); diagnostics.poll(0x03); diagnostics.run(300);
+  CHECK(diagnostics.last().d[7] == 0x41 && diagnostics.last().d[10] == 0x02 &&
+        diagnostics.last().d[11] == 0x02 && diagnostics.last().d[12] == 0x00);
   printf("user menu fetch expansion ok\n");
 }
 
