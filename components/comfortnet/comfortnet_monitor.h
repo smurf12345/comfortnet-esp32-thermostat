@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -212,6 +213,12 @@ class Monitor {
   // 0x86 fault history, 0x1D/0x1E ECM motor data).
   std::string indoor_ident;              // combined identification from 0x8E
   std::string indoor_model_number, indoor_serial_number;
+  std::string indoor_menu_model_number, indoor_menu_serial_number, indoor_menu_software_version;
+  std::string indoor_setup_ht_trim, indoor_setup_ht_on, indoor_setup_ht_off, indoor_setup_ht_adj;
+  std::string indoor_status_menu_mode;
+  float indoor_status_menu_cfm = NAN;
+  std::string indoor_nonct_cl_kbtu, indoor_nonct_cl_trim, indoor_nonct_cl_profile;
+  std::string indoor_nonct_cl_on, indoor_nonct_cl_off;
   std::string stat_ident;                // combined thermostat identification from 0x8E
   std::string stat_model_number, stat_serial_number;
   float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
@@ -598,6 +605,64 @@ class Monitor {
     }
   }
 
+  static std::string user_menu_field(const std::string &text, const char *label) {
+    const std::string marker = std::string("[auto]") + label;
+    size_t begin = 0;
+    while (begin <= text.size()) {
+      size_t end = text.find('\n', begin);
+      if (end == std::string::npos) end = text.size();
+      size_t first = begin;
+      while (first < end && text[first] == ' ') ++first;
+      if (text.compare(first, marker.size(), marker) == 0) {
+        size_t value = first + marker.size();
+        while (value < end && text[value] == ' ') ++value;
+        size_t last = end;
+        while (last > value && text[last - 1] == ' ') --last;
+        return text.substr(value, last - value);
+      }
+      if (end == text.size()) break;
+      begin = end + 1;
+    }
+    return {};
+  }
+
+  static std::string user_menu_selected_value(const std::string &text, const char *label) {
+    const std::string concat_marker = std::string("[editable concat]") + label;
+    const std::string editable_marker = std::string("[editable]") + label;
+    size_t begin = 0;
+    while (begin <= text.size()) {
+      size_t end = text.find('\n', begin);
+      if (end == std::string::npos) end = text.size();
+      size_t first = begin;
+      while (first < end && text[first] == ' ') ++first;
+      const bool matches = text.compare(first, concat_marker.size(), concat_marker) == 0 ||
+                           text.compare(first, editable_marker.size(), editable_marker) == 0;
+      if (matches) {
+        const size_t selected = text.find("[selected]", first);
+        if (selected != std::string::npos && selected < end) {
+          size_t value = selected + sizeof("[selected]") - 1;
+          while (value < end && text[value] == ' ') ++value;
+          size_t last = value;
+          while (last < end && text[last] != ' ') ++last;
+          return text.substr(value, last - value);
+        }
+        return {};
+      }
+      if (end == text.size()) break;
+      begin = end + 1;
+    }
+    return {};
+  }
+
+  static bool user_menu_number(const std::string &text, float &value) {
+    if (text.empty()) return false;
+    char *end = nullptr;
+    const float parsed = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0' || !std::isfinite(parsed)) return false;
+    value = parsed;
+    return true;
+  }
+
   void decode_user_menu(uint8_t nt, const uint8_t *p, uint8_t plen) {
     if (plen < 7 || p[0] != 0x01) return;
     heat_pump_user_menu_us = last_frame_us;
@@ -641,6 +706,32 @@ class Monitor {
     heat_pump_user_menu = text;
     const uint16_t offset = uint16_t(p[3]) << 8 | p[4];
     user_menus[std::make_tuple(nt, p[1], p[2], offset)] = text;
+    if (nt == 0x02 && p[1] == 0x03 && p[2] == 0x00) {
+      indoor_menu_model_number = user_menu_field(text, "MOD NUM");
+      indoor_menu_serial_number = user_menu_field(text, "SER NUM");
+      indoor_menu_software_version = user_menu_field(text, "SOFTWARE");
+    }
+    if (nt == 0x02 && p[1] == 0x04 && p[2] == 0x00) {
+      indoor_setup_ht_trim = user_menu_selected_value(text, "HT TRM");
+      indoor_setup_ht_on = user_menu_selected_value(text, "HT ON");
+      indoor_setup_ht_off = user_menu_selected_value(text, "HT OFF");
+      indoor_setup_ht_adj = user_menu_selected_value(text, "HT ADJ");
+    }
+    if (nt == 0x02 && p[1] == 0x05 && p[2] == 0x00) {
+      indoor_status_menu_mode = user_menu_field(text, "MODE");
+      const std::string cfm = user_menu_field(text, "CFM");
+      if (!user_menu_number(cfm, indoor_status_menu_cfm)) {
+        indoor_status_menu_cfm = NAN;
+        ESP_LOGW(TAG, "[%s] indoor Status menu CFM is missing or not numeric", wall.c_str());
+      }
+    }
+    if (nt == 0x02 && p[1] == 0x06 && p[2] == 0x00) {
+      indoor_nonct_cl_kbtu = user_menu_selected_value(text, "CL KBTU");
+      indoor_nonct_cl_trim = user_menu_selected_value(text, "CL TRM");
+      indoor_nonct_cl_profile = user_menu_selected_value(text, "CL PRFL");
+      indoor_nonct_cl_on = user_menu_selected_value(text, "CL ON");
+      indoor_nonct_cl_off = user_menu_selected_value(text, "CL OFF");
+    }
     char raw[768];
     to_hex(p, plen, raw, sizeof(raw));
     ESP_LOGI(TAG, "[%s] USER MENU node-type=%02X main=%u sub=%u offset=%u max=%u decoded: %s",

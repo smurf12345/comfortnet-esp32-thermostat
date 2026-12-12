@@ -44,6 +44,43 @@ reboot. To save/share it, download the ESPHome log and include both `USER MENU .
 to refine the parser. Offset-based pagination is not automated. The firmware does not send menu-update
 (`42`) commands.
 
+The thermostat's **Menu > ComfortNet User Menu > Indoor Unit > Diagnostics** screen is thermostat
+node type `01`, Main Menu `2`, Sub Menu `0`. **Fetch indoor diagnostic faults** requests that page
+read-only on demand; its latest decoded response appears in **Indoor unit diagnostic faults**. The
+response includes the six fault entries and a clear option, but the diagnostic node does not select
+or send that option. The entity is empty until a response arrives and the latest response is retained
+in RAM until reboot. This menu fetch is distinct from the passive `0x86` **Fault history** entity.
+
+The next menu, **Menu > ComfortNet User Menu > Indoor Unit > Identification**, is furnace node type
+`02`, Main Menu `3`, Sub Menu `0`. **Fetch indoor unit identification** requests that page read-only.
+Its `MOD NUM`, `SER NUM`, and `SOFTWARE` values populate the separate **Indoor unit menu model number**,
+**Indoor unit menu serial number**, and **Indoor unit menu software version** entities. These are
+empty until a menu response arrives and retain the latest values in RAM until another response or
+reboot. They are separate from the indoor-unit identity entities populated by the `0x8E`
+identification response.
+
+**Menu > ComfortNet User Menu > Indoor Unit > Set-Up** is furnace node type `02`, Main Menu `4`,
+Sub Menu `0`. **Fetch indoor unit set-up** requests that page read-only. Four template Select
+entities report the currently `[selected]` value; their Home Assistant `options` attribute contains
+the menu's possible values. The `HT TRM` choices explicitly include `%`. The capture does not state
+units for `HT ON`, `HT OFF`, or `HT ADJ`, so those values are kept unitless rather than guessed.
+Selecting an option in Home Assistant does not send a menu write.
+
+**Menu > ComfortNet User Menu > Indoor Unit > Status** is furnace node type `02`, Main Menu `5`,
+Sub Menu `0`. **Fetch indoor unit Status Menu** reads it on demand. **Indoor unit Status Menu mode**
+reports the observed `MODE` value (`FAN`), and **Indoor unit Status Menu CFM** reports `CFM` as an
+airflow measurement.
+
+**Menu > ComfortNet User Menu > Indoor Unit > Non-CT Air Conditioner** is furnace node type `02`,
+Main Menu `6`, Sub Menu `0`. **Fetch Non-CT air conditioner menu** reads it on demand. Five read-only
+Select entities expose the selected `CL KBTU`, `CL TRM`, `CL PRFL`, `CL ON`, and `CL OFF` values;
+their options attribute lists the choices from the capture. `CL KBTU` is shown in kBTU and `CL TRM`
+in percent. The capture does not identify units for `CL ON` or `CL OFF`, so those remain unitless.
+Selecting an option in Home Assistant does not send a menu write.
+
+For a human-readable inventory of the captured furnace and thermostat menus, decoded payload examples,
+and current interpretation caveats, see [USER_MENUS.md](USER_MENUS.md).
+
 Every frame is checked against `allowed_out()` again immediately before transmission. For message `03`,
 the allow-list also requires the thermostat destination, this node's source type, the direct-send header,
 the exact four-byte command shape, and a valid value. Equipment demand commands and all other command
@@ -236,6 +273,15 @@ was switched OFF stays OFF.
 | button **Fetch all user menus** | fetch wildcard titles and then each numbered Main Menu/Sub Menu |
 | select **User menu: target**, numbers **User menu: main menu / sub menu**, button **Fetch selected user menu** | request one target's wildcard list (`main=0`, `sub=0`) or a selected Main Menu/Sub Menu (`1..10`) |
 | text sensor **Selected user menu** | decoded response retained for the selected target, Main Menu, and Sub Menu |
+| button **Fetch indoor diagnostic faults**, text sensor **Indoor unit diagnostic faults** | fetch thermostat menu `01/2/0` on demand and show its latest decoded fault entries |
+| button **Fetch indoor unit identification** | fetch furnace menu `02/3/0` on demand |
+| text sensors **Indoor unit menu model number / serial number / software version** | separate values parsed from furnace menu `02/3/0`; distinct from `0x8E` identity |
+| button **Fetch indoor unit set-up** | fetch furnace menu `02/4/0` on demand |
+| selects **Indoor unit HT trim / HT ON / HT OFF / HT adjustment** | selected values from furnace menu `02/4/0`; select options are exposed as Home Assistant options |
+| button **Fetch indoor unit Status Menu** | fetch furnace menu `02/5/0` on demand |
+| text sensor **Indoor unit Status Menu mode**, sensor **Indoor unit Status Menu CFM** | `MODE` text and CFM from furnace menu `02/5/0` |
+| button **Fetch Non-CT air conditioner menu** | fetch furnace menu `02/6/0` on demand |
+| selects **Non-CT AC CL KBTU / CL trim / CL profile / CL ON / CL OFF** | selected values from furnace menu `02/6/0`; choices appear in the options attribute |
 | text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |
 | binary sensor **Bus node joined** | has an address and is being polled |
 | sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |

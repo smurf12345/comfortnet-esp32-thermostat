@@ -244,7 +244,7 @@ The sensor sits on the outdoor unit and reads high in direct sun, by as much as 
 The thermostat's installer menus for equipment settings are read and written over the bus. Example, the heat pump's Cool Set-Up page:
 
 - **Get** `41`: `01 06 00 00 00 F0`. The reply `C1` (163 bytes) is the whole page as text.
-  - Option markers: `E8` = selected, `E0` = not selected, `E5` = start of an item.
+  - Menu tags include `E8` = selected, `E1` = editable, `E2` = automatic, `E5` = editable concatenated options, and `E0` = separator.
   - `01 00 00 00 00 F0` returns the list of menus.
 - **Set** `42`: `01 06 05 55 00 <option> AA`, where the option is a 1-based index.
   - For DEHUM: `01` = ON, `02` = OFF.
@@ -264,6 +264,8 @@ This firmware supports read-only wildcard and specific-Main-Menu fetches for nod
 `01 00 00 00 00 F0`; a specific Main Menu replaces the second byte with `01..0A`.
 It does not send `42`; menu writes
 remain disabled until selected menu values, child indexes, and confirmation behavior are verified.
+See [USER_MENUS.md](USER_MENUS.md) for the current captured furnace/thermostat menu inventory and
+payload decoding caveats.
 
 ## Behaviour without a thermostat
 

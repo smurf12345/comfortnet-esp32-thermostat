@@ -561,6 +561,75 @@ static void test_user_menu_decode() {
   CHECK(monitor.user_menus[menu_key].find("DEHUM") != std::string::npos);
   CHECK(monitor.user_menus.find(std::make_tuple(uint8_t(0x03), uint8_t(0x06), uint8_t(0), uint16_t(0))) ==
         monitor.user_menus.end());
+
+  cn::Monitor thermostat;
+  const std::vector<uint8_t> diagnostics = {
+      0x01, 0x02, 0x00, 0x00, 0x00, 0xF0, 0xC2, 0xE2,
+      'F', 'A', 'U', 'L', 'T', ' ', '1', ' ', 'B', '4',
+      ' ', ' ', 'M', 'O', 'T', 'O', 'R', ' ', 'T', 'R', 'I', 'P', 'S', 0xC3};
+  thermostat.on_frame(mk(0xFF, 0x01, 0x02, 0x02, 0x1E, 0x00, 0x01, 0xC1, 0x20, diagnostics, 12000000));
+  const auto diagnostic_key = std::make_tuple(uint8_t(0x01), uint8_t(0x02), uint8_t(0), uint16_t(0));
+  CHECK(thermostat.user_menus[diagnostic_key].find("FAULT 1 B4  MOTOR TRIPS") != std::string::npos);
+
+  cn::Monitor identity;
+  const std::vector<uint8_t> identification = {
+      0x01, 0x03, 0x00, 0x00, 0x00, 0xF0,
+      0xC2, 0xE2, 'M', 'O', 'D', ' ', 'N', 'U', 'M', ' ', 'A', 'M', 'V', 'M', '9', '7', '1', '2', '0', '5', 'D', 'N', 'A', 'A', 0xC3,
+      0xC2, 0xE2, 'S', 'E', 'R', ' ', 'N', 'U', 'M', ' ', '1', '6', '1', '2', '0', '3', '6', '3', '8', '7', 0xC3,
+      0xC2, 0xE2, 'S', 'O', 'F', 'T', 'W', 'A', 'R', 'E', ' ', '1', '.', '0', '7', 0xC3};
+  identity.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, identification, 13000000));
+  CHECK(identity.indoor_menu_model_number == "AMVM971205DNAA");
+  CHECK(identity.indoor_menu_serial_number == "1612036387");
+  CHECK(identity.indoor_menu_software_version == "1.07");
+
+  cn::Monitor setup;
+  const std::vector<uint8_t> setup_menu = {
+      0x01, 0x04, 0x00, 0x00, 0x00, 0xF0,
+      0xC2, 0xE5, 'H', 'T', ' ', 'T', 'R', 'M', 0xE0,
+      '-', '1', '5', '%', 0xE0, '0', '%', 0xE8, '0', '%', 0xE0, '3', '%', 0xC3,
+      0xC2, 0xE5, 'H', 'T', ' ', 'O', 'N', 0xE0, '5', 0xE0, '1', '0',
+      0xE8, '2', '0', 0xE0, '2', '5', 0xE0, '3', '0', 0xC3,
+      0xC2, 0xE5, 'H', 'T', ' ', 'O', 'F', 'F', 0xE0, '3', '0',
+      0xE0, '6', '0', 0xE0, '9', '0', 0xE8, '1', '2', '0',
+      0xE0, '1', '5', '0', 0xE0, '1', '8', '0', 0xC3,
+      0xC2, 0xE1, 'H', 'T', ' ', 'A', 'D', 'J', 0xE0, '1',
+      0xE8, '2', 0xE0, '3', 0xE0, '4', 0xC3};
+  setup.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, setup_menu, 14000000));
+  CHECK(setup.indoor_setup_ht_trim == "0%");
+  CHECK(setup.indoor_setup_ht_on == "20");
+  CHECK(setup.indoor_setup_ht_off == "120");
+  CHECK(setup.indoor_setup_ht_adj == "2");
+
+  cn::Monitor status;
+  const std::vector<uint8_t> status_menu = {
+      0x01, 0x05, 0x00, 0x00, 0x00, 0xF0,
+      0xB6, 0xC5, 0xD5, 'S', 'T', 'A', 'T', 'U', 'S', 0xB7,
+      0xC2, 0xE2, 'M', 'O', 'D', 'E', ' ', 'F', 'A', 'N', 0xC3,
+      0xC2, 0xE2, 'C', 'F', 'M', 0xE0, '5', '5', '0', 0xC3};
+  status.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, status_menu, 15000000));
+  CHECK(status.indoor_status_menu_mode == "FAN");
+  CHECK(status.indoor_status_menu_cfm == 550.0f);
+
+  cn::Monitor nonct;
+  const std::vector<uint8_t> nonct_menu = {
+      0x01, 0x06, 0x00, 0x00, 0x00, 0xF0,
+      0xC2, 0xE5, 'C', 'L', ' ', 'K', 'B', 'T', 'U', 0xE0,
+      '1', '8', 0xE0, '2', '4', 0xE0, '3', '0', 0xE0, '3', '6',
+      0xE0, '4', '2', 0xE8, '4', '8', 0xE0, '6', '0', 0xC3,
+      0xC2, 0xE5, 'C', 'L', ' ', 'T', 'R', 'M', 0xE0,
+      '-', '1', '5', '%', 0xE0, '0', '%', 0xE8, '0', '%', 0xE0, '3', '%', 0xC3,
+      0xC2, 0xE5, 'C', 'L', ' ', 'P', 'R', 'F', 'L', 0xE8, 'A',
+      0xE0, 'B', 0xE0, 'C', 0xE0, 'D', 0xC3,
+      0xC2, 0xE5, 'C', 'L', ' ', 'O', 'N', 0xE8, '5',
+      0xE0, '1', '0', 0xE0, '2', '0', 0xE0, '3', '0', 0xC3,
+      0xC2, 0xE5, 'C', 'L', ' ', 'O', 'F', 'F', 0xE8, '3', '0',
+      0xE0, '6', '0', 0xE0, '9', '0', 0xE0, '1', '2', '0', 0xC3};
+  nonct.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, nonct_menu, 16000000));
+  CHECK(nonct.indoor_nonct_cl_kbtu == "48");
+  CHECK(nonct.indoor_nonct_cl_trim == "0%");
+  CHECK(nonct.indoor_nonct_cl_profile == "A");
+  CHECK(nonct.indoor_nonct_cl_on == "5");
+  CHECK(nonct.indoor_nonct_cl_off == "30");
   printf("user menu decode ok\n");
 }
 
