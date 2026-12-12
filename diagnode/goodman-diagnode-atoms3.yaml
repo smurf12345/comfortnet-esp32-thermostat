@@ -199,6 +199,16 @@ number:
     initial_value: 0
     optimistic: true
   - platform: template
+    id: user_menu_sub
+    name: "User menu: sub menu"
+    icon: mdi:format-list-numbered
+    mode: box
+    min_value: 0
+    max_value: 10
+    step: 1
+    initial_value: 0
+    optimistic: true
+  - platform: template
     id: poll_interval
     name: "Bus node: poll interval"
     icon: mdi:timer-outline
@@ -330,7 +340,10 @@ button:
             }
           }
           const float main = id(user_menu_main).state;
-          ctd::request_user_menu(target, std::isfinite(main) ? uint8_t(std::lround(main)) : 0);
+          const float sub = id(user_menu_sub).state;
+          ctd::request_user_menu(target,
+              std::isfinite(main) ? uint8_t(std::lround(main)) : 0,
+              std::isfinite(sub) ? uint8_t(std::lround(sub)) : 0);
   - platform: template
     name: "Bus node: rejoin network"
     icon: mdi:lan-pending
@@ -788,10 +801,13 @@ text_sensor:
         }
       }
       const float main_value = id(user_menu_main).state;
-      if (!std::isfinite(main_value) || main_value < 0 || main_value > 10) return {};
+      const float sub_value = id(user_menu_sub).state;
+      if (!std::isfinite(main_value) || main_value < 0 || main_value > 10 ||
+          !std::isfinite(sub_value) || sub_value < 0 || sub_value > 10) return {};
       const uint8_t main = uint8_t(std::lround(main_value));
+      const uint8_t sub = uint8_t(std::lround(sub_value));
       auto &menus = cn::monitor().user_menus;
-      auto it = menus.find(std::make_tuple(target, main, uint8_t(0), uint16_t(0)));
+      auto it = menus.find(std::make_tuple(target, main, sub, uint16_t(0)));
       if (it == menus.end()) return {};
       return it->second;
   # "off (listening only)" / "answering discovery" / "joined as 03" ...

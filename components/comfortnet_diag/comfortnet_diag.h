@@ -135,8 +135,8 @@ inline bool allowed_out(const Out &o, bool controls_enabled = false) {
     case 0x41: {                                                            // read-only user-menu fetch
       return o.d[0] == COORD && o.d[2] == 0x02 && o.d[3] == 0x02 &&
              (o.d[4] == 0x01 || o.d[4] == 0x02 || o.d[4] == 0x03 || o.d[4] == 0x05) && o.d[5] == 0x00 && o.d[6] == NODE_TYPE &&
-             o.d[9] == 6 &&
-             o.d[10] == 0x01 && o.d[11] <= 0x0A && o.d[12] == 0x00 &&
+             o.d[9] == 6 && (o.d[11] != 0x00 || o.d[12] == 0x00) &&
+             o.d[10] == 0x01 && o.d[11] <= 0x0A && o.d[12] <= 0x0A &&
              o.d[13] == 0x00 && o.d[14] == 0x00 && o.d[15] == 0xF0;
     }
     case 0x03: {  // direct thermostat setting command; payload is command LE, reserved, value
@@ -175,7 +175,7 @@ class Node {
   std::atomic<bool> rejoin_request{false};     // set from the main loop; handled in tick()
   std::atomic<uint32_t> request_every_s{60};   // thermostat status poll interval
   std::atomic<bool> user_menu_fetch_pending{false};
-  std::deque<uint16_t> pending_user_menu_targets_;
+  std::deque<uint32_t> pending_user_menu_targets_;
   void (*event_fn)(char level, const char *msg) = nullptr;
   uint32_t (*rand_fn)() = nullptr;
 
@@ -196,11 +196,11 @@ class Node {
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
   bool set_humidification_setpoint(uint8_t value) { return queue_setting(CTL_HUMIDIFICATION_SETPOINT, value); }
-  bool request_user_menu(uint8_t target_type, uint8_t main_menu) {
+  bool request_user_menu(uint8_t target_type, uint8_t main_menu, uint8_t sub_menu = 0) {
     if (!enabled.load() || state != State::ADDRESSED || req_pending_ || !outbox_.empty()) return false;
     if (target_type != 0x01 && target_type != 0x02 && target_type != 0x03 && target_type != 0x05) return false;
-    if (main_menu > 0x0A) return false;
-    pending_user_menu_targets_.push_back(uint16_t(target_type) << 8 | main_menu);
+    if (main_menu > 0x0A || sub_menu > 0x0A || (main_menu == 0 && sub_menu != 0)) return false;
+    pending_user_menu_targets_.push_back(uint32_t(target_type) << 16 | uint32_t(main_menu) << 8 | sub_menu);
     user_menu_fetch_pending.store(true);
     return true;
   }
@@ -209,7 +209,7 @@ class Node {
     // 01 thermostat, 02 furnace/coordinator, 03 air handler, 05 heat pump.
     // Absent node types are routed away and simply time out; no write is sent.
     static const uint8_t types[4] = {0x02, 0x01, 0x03, 0x05};
-    for (uint8_t type : types) pending_user_menu_targets_.push_back(uint16_t(type) << 8);
+    for (uint8_t type : types) pending_user_menu_targets_.push_back(uint32_t(type) << 16);
     user_menu_fetch_pending.store(true);
     return true;
   }
@@ -241,7 +241,14 @@ class Node {
     if (req_pending_ && src != COORD && dst == COORD && cls == 0x20 && mt == (req_mt_ | 0x80) &&
         f.d[6] == req_target_) {
       req_overheard_ = true;
-      if (req_mt_ == 0x41) queue_user_menu_titles(p, n);
+      if (req_mt_ == 0x41 && mt == 0xC1 && n >= 7 && p[0] == 0x01 &&
+          p[1] == req_user_menu_main_ && p[2] == req_user_menu_sub_) {
+        queue_user_menu_titles(p, n);
+        req_pending_ = false;
+        req_failures_ = 0;
+        ++st.request_replies;
+        if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
+      }
     }
     // The thermostat's 0x83 confirms a direct setting command addressed to this node.
     if (state == State::ADDRESSED && src == THERMOSTAT_ADDR && dst == addr && sub == subnet &&
@@ -344,7 +351,7 @@ class Node {
         if (req_pending_ && (mt & 0x7F) == req_mt_) {
           if (req_mt_ == 0x41) {
             if (mt != 0xC1 || n < 7 || p[0] != 0x01 ||
-                p[1] != req_user_menu_main_ || p[2] != 0x00) break;
+                p[1] != req_user_menu_main_ || p[2] != req_user_menu_sub_) break;
             queue_user_menu_titles(p, n);
           }
           req_pending_ = false; req_failures_ = 0; ++st.request_replies;
@@ -435,21 +442,27 @@ class Node {
       req_was_on_ = req_on;
       if (controls_enabled.load() && !req_pending_ && outbox_.empty())
         queue_pending_setting();
-      if (user_menu_fetch_pending.exchange(false) && !req_pending_ && outbox_.empty()) {
-        if (pending_user_menu_targets_.empty()) return;
-        const uint16_t menu_request = pending_user_menu_targets_.front();
-        pending_user_menu_targets_.pop_front();
-        const uint8_t target_type = uint8_t(menu_request >> 8);
-        const uint8_t main_menu = uint8_t(menu_request & 0xFF);
-        const uint8_t payload[6] = {0x01, main_menu, 0x00, 0x00, 0x00, 0xF0};
-        Out o; build(o, COORD, addr, subnet, 0x02, target_type, 0x00, 0x41, 0x20, payload, sizeof(payload),
-                    "get user-menu level 1");
-        queue_reply(o);
-        req_pending_ = true; req_overheard_ = false; req_mt_ = 0x41; req_target_ = target_type;
-        req_user_menu_main_ = main_menu;
-        req_user_menu_titles_expanded_ = false;
-        req_sent_us_ = INT64_MAX; ++st.requests_sent;
-        next_req_us_ = now + 1000 * MS;
+      if (!req_pending_ && outbox_.empty() && user_menu_fetch_pending.load()) {
+        if (pending_user_menu_targets_.empty()) {
+          user_menu_fetch_pending.store(false);
+        } else if (req_on && now >= next_req_us_) {
+          // Let a due thermostat poll run before continuing a long menu scan.
+        } else if (user_menu_fetch_pending.exchange(false)) {
+          const uint32_t menu_request = pending_user_menu_targets_.front();
+          pending_user_menu_targets_.pop_front();
+          const uint8_t target_type = uint8_t(menu_request >> 16);
+          const uint8_t main_menu = uint8_t(menu_request >> 8);
+          const uint8_t sub_menu = uint8_t(menu_request);
+          const uint8_t payload[6] = {0x01, main_menu, sub_menu, 0x00, 0x00, 0xF0};
+          Out o; build(o, COORD, addr, subnet, 0x02, target_type, 0x00, 0x41, 0x20, payload, sizeof(payload),
+                      "get user-menu level");
+          queue_reply(o);
+          req_pending_ = true; req_overheard_ = false; req_mt_ = 0x41; req_target_ = target_type;
+          req_user_menu_main_ = main_menu;
+          req_user_menu_sub_ = sub_menu;
+          req_user_menu_titles_expanded_ = false;
+          req_sent_us_ = INT64_MAX; ++st.requests_sent;
+        }
       }
       if (req_on && !req_pending_ && outbox_.empty() && now >= next_req_us_) {
         const bool config_due = now >= next_config_us_;
@@ -558,7 +571,7 @@ class Node {
   int64_t wait_since_ = 0;
   uint8_t join_addr_ = 0, join_subnet_ = 0;
   bool req_pending_ = false, req_overheard_ = false; uint8_t req_mt_ = 0, req_target_ = 0;
-  uint8_t req_user_menu_main_ = 0;
+  uint8_t req_user_menu_main_ = 0, req_user_menu_sub_ = 0;
   bool req_user_menu_titles_expanded_ = false;
   int64_t req_sent_us_ = 0, next_req_us_ = 0, next_config_us_ = 0, paused_until_us_ = 0;
   int req_failures_ = 0;
@@ -589,9 +602,10 @@ class Node {
       return;
     const uint8_t count = user_menu_title_count(p, n);
     for (uint8_t main = 1; main <= count; ++main)
-      pending_user_menu_targets_.push_back(uint16_t(req_target_) << 8 | main);
+      for (uint8_t sub = 0; sub <= 0x0A; ++sub)
+        pending_user_menu_targets_.push_back(uint32_t(req_target_) << 16 | uint32_t(main) << 8 | sub);
     req_user_menu_titles_expanded_ = true;
-    ev('I', "user-menu title list for node type %02X contains %u Main Menus",
+    ev('I', "user-menu title list for node type %02X contains %u Main Menus; probing Sub Menus 0-10",
        req_target_, count);
   }
 
@@ -1013,8 +1027,8 @@ inline bool set_humidification_setpoint_pct(float value) {
 inline bool set_system_mode(uint8_t value) { return node().set_system_mode(value); }
 inline bool set_fan_mode(uint8_t value) { return node().set_fan_mode(value); }
 inline bool request_user_menus() { return node().request_user_menus(); }
-inline bool request_user_menu(uint8_t target_type, uint8_t main_menu) {
-  return node().request_user_menu(target_type, main_menu);
+inline bool request_user_menu(uint8_t target_type, uint8_t main_menu, uint8_t sub_menu = 0) {
+  return node().request_user_menu(target_type, main_menu, sub_menu);
 }
 inline void set_poll_interval_s(float s) {
   if (std::isnan(s)) return;

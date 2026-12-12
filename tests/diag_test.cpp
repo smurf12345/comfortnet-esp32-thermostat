@@ -143,7 +143,12 @@ static void test_allow_list() {
   const uint8_t menu_q[6] = {0x01, 0x00, 0x00, 0x00, 0x00, 0xF0};
   Out menu; ctd::build(menu, ctd::COORD, 3, 2, 0x02, 0x05, 0x00, 0x41, 0x20, menu_q, sizeof(menu_q), "menu");
   CHECK(ctd::allowed_out(menu));
-  menu.d[11] = 0x06;
+  menu.d[12] = 0x0A;
+  CHECK(ctd::allowed_out(menu));
+  menu.d[12] = 0x0B;
+  CHECK(!ctd::allowed_out(menu));
+  menu.d[11] = 0x00;
+  menu.d[12] = 0x01;
   CHECK(!ctd::allowed_out(menu));
   const auto setting = [](uint8_t dst, uint8_t src_type, uint8_t b3, uint8_t b4, uint8_t b5,
                           uint8_t command, uint8_t reserved, uint8_t value, uint8_t length = 4) {
@@ -545,6 +550,11 @@ static void test_user_menu_decode() {
   CHECK(monitor.heat_pump_user_menu.find("[editable concat]") != std::string::npos);
   const auto menu_key = std::make_tuple(uint8_t(0x05), uint8_t(0x06), uint8_t(0), uint16_t(0));
   CHECK(monitor.user_menus[menu_key].find("DEHUM") != std::string::npos);
+  payload[2] = 0x01;
+  monitor.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x05, 0xC1, 0x20, payload, 10500000));
+  const auto sub_menu_key = std::make_tuple(uint8_t(0x05), uint8_t(0x06), uint8_t(1), uint16_t(0));
+  CHECK(monitor.user_menus[sub_menu_key].find("DEHUM") != std::string::npos);
+  CHECK(monitor.user_menus.size() == 2);
   monitor.self_addr = 0x02;
   monitor.self_req_type = 0x03;
   monitor.on_frame(mk(0x02, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0xC1, 0x20, payload, 11000000));
@@ -571,7 +581,29 @@ static void test_user_menu_fetch_expands_titles() {
   b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x02, 0xC1, 0x20, titles, b.now));
   b.run(300);
   b.poll(0x03); b.run(300);
-  CHECK(b.last().d[7] == 0x41 && b.last().d[10] == 0x01 && b.last().d[11] == 0x01);
+  CHECK(b.last().d[7] == 0x41 && b.last().d[10] == 0x01 &&
+        b.last().d[11] == 0x01 && b.last().d[12] == 0x00);
+  CHECK(b.nd.pending_user_menu_targets_.size() == 21);
+  b.coord_ack(0x03, 0x02, 0x05, 0x00, 0x41); b.run(100);
+  const std::vector<uint8_t> main_1_sub_0 = {0x01, 0x01, 0x00, 0x00, 0x00, 0xF0,
+                                             0xB6, 'M', 'A', 'I', 'N', 0xB7};
+  b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x05, 0x00, 0x02, 0xC1, 0x20, main_1_sub_0, b.now));
+  b.run(100);
+  b.run(1); b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0x41 && b.last().d[11] == 0x01 && b.last().d[12] == 0x01);
+
+  Bus specific;
+  specific.nd.enabled = true;
+  CHECK(specific.join(0x03) == 0x03);
+  CHECK(specific.nd.request_user_menu(0x01, 0x01, 0x07));
+  specific.run(1); specific.poll(0x03); specific.run(300);
+  CHECK(specific.last().d[7] == 0x41 && specific.last().d[10] == 0x01 &&
+        specific.last().d[11] == 0x01 && specific.last().d[12] == 0x07);
+  specific.coord_ack(0x03, 0x02, 0x05, 0x00, 0x41); specific.run(100);
+  const std::vector<uint8_t> direct_submenu = {0x01, 0x01, 0x07, 0x00, 0x00, 0xF0,
+                                               0xB6, 'T', 'S', 'T', 'A', 'T', 0xB7};
+  specific.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x05, 0x00, 0x01, 0xC1, 0x20, direct_submenu, specific.now));
+  CHECK(specific.nd.st.request_replies == 1 && specific.nd.st.request_timeouts == 0);
   printf("user menu fetch expansion ok\n");
 }
 
