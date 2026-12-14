@@ -7,3 +7,6 @@ __pycache__/
 *.out
 tests/build/
 .DS_Store
+
+# Local-only ClimateTalk spec reference (copyrighted source; never push)
+spec-ref/
