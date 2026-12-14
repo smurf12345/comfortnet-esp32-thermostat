@@ -1008,10 +1008,10 @@ text_sensor:
     icon: mdi:history
     update_interval: 5s
     lambda: |-
-      auto &menus = cn::monitor().user_menus;
-      auto it = menus.find(std::make_tuple(uint8_t(0x02), uint8_t(0x02), uint8_t(0x00), uint16_t(0)));
-      if (it == menus.end() || it->second.empty()) return {};
-      return it->second;
+      // Parsed from Menu > ComfortNet User Menu > Indoor Unit > Diagnostics (main 2, sub 0).
+      const auto &s = cn::monitor().indoor_diag_faults;
+      if (s.empty()) return {};
+      return s;
   - platform: template
     name: "Indoor unit menu model number"
     icon: mdi:identifier

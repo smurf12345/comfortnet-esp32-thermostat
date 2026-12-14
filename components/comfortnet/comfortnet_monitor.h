@@ -219,7 +219,10 @@ class Monitor {
   float indoor_status_menu_cfm = NAN;
   std::string indoor_nonct_cl_kbtu, indoor_nonct_cl_trim, indoor_nonct_cl_profile;
   std::string indoor_nonct_cl_on, indoor_nonct_cl_off;
-  std::string stat_ident;                // combined thermostat identification from 0x8E
+  // Indoor unit Diagnostics menu (main 2, sub 0): stored fault codes, compacted to
+  // "1: B4 MOTOR TRIPS; 2: B6 MOTOR VOLTS; ..." (or "none") to fit a HA text sensor.
+  std::string indoor_diag_faults;
+  std::string stat_ident;               // combined thermostat identification from 0x8E
   std::string stat_model_number, stat_serial_number;
   float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
   float indoor_btu = NAN;                // config d[4] * 1000
@@ -654,6 +657,40 @@ class Monitor {
     return {};
   }
 
+  // "[auto]FAULT 1 B4  MOTOR TRIPS" lines -> "1: B4 MOTOR TRIPS; ...", or "none".
+  static std::string user_menu_faults(const std::string &text) {
+    static const char marker[] = "[auto]FAULT";
+    std::string out;
+    size_t begin = 0;
+    while (begin < text.size()) {
+      size_t end = text.find('\n', begin);
+      if (end == std::string::npos) end = text.size();
+      size_t first = begin;
+      while (first < end && text[first] == ' ') ++first;
+      if (text.compare(first, sizeof(marker) - 1, marker) == 0) {
+        std::string words;  // the rest of the line with runs of spaces collapsed
+        for (size_t i = first + sizeof(marker) - 1; i < end; ++i) {
+          if (text[i] == ' ') {
+            if (!words.empty() && words.back() != ' ') words.push_back(' ');
+          } else {
+            words.push_back(text[i]);
+          }
+        }
+        while (!words.empty() && words.back() == ' ') words.pop_back();
+        const size_t sp = words.find(' ');  // "1 B4 MOTOR TRIPS" -> "1: B4 MOTOR TRIPS"
+        if (sp != std::string::npos) words.insert(sp, ":");
+        if (!words.empty()) {
+          if (!out.empty()) out.append("; ");
+          out.append(words);
+        }
+      }
+      begin = end + 1;
+    }
+    if (out.empty()) return "none";
+    if (out.size() > 255) out.resize(255);  // Home Assistant state limit
+    return out;
+  }
+
   static bool user_menu_number(const std::string &text, float &value) {
     if (text.empty()) return false;
     char *end = nullptr;
@@ -710,6 +747,13 @@ class Monitor {
       indoor_menu_model_number = user_menu_field(text, "MOD NUM");
       indoor_menu_serial_number = user_menu_field(text, "SER NUM");
       indoor_menu_software_version = user_menu_field(text, "SOFTWARE");
+    }
+    // The furnace's Diagnostics reply arrives stamped with either the furnace (02) or
+    // the coordinator/thermostat (01) node type, like the identification menu above;
+    // the "DIAG" title / FAULT lines confirm it is the indoor unit's menu.
+    if ((nt == 0x01 || nt == 0x02) && p[1] == 0x02 && p[2] == 0x00 && offset == 0 &&
+        (text.compare(0, 4, "DIAG") == 0 || text.find("[auto]FAULT") != std::string::npos)) {
+      indoor_diag_faults = user_menu_faults(text);
     }
     if (nt == 0x02 && p[1] == 0x04 && p[2] == 0x00) {
       indoor_setup_ht_trim = user_menu_selected_value(text, "HT TRM");
