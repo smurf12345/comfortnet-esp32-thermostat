@@ -172,7 +172,7 @@ sensor:
       if (std::isnan(v)) return {};
       return v;
   - platform: template
-    name: "Thermostat heat/cool demand"
+    name: "Thermostat heat cool demand"
     unit_of_measurement: "%"
     state_class: measurement
     accuracy_decimals: 1

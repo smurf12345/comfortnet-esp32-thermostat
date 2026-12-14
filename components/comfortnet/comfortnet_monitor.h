@@ -610,9 +610,7 @@ class Monitor {
       ESP_LOGI(TAG, "[%s] %s%s %s refresh=%s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(), reply ? "reply: " : "", what,
                detail, rf, src, node_name(src), dst, node_name(dst), hx);
     if (!reply && src == 0x01) {
-      char buf[120];
-      snprintf(buf, sizeof(buf), "%s %s %s", wall.c_str(), what, detail);
-      last_command = buf;
+      last_command = wall + " " + what + " " + detail;
       if (p[0] == 0x62) stat_dehum_pct = demand;
       if (p[0] == 0x64 || p[0] == 0x65 || p[0] == 0x67) {
         stat_demand_pct = demand;
@@ -967,7 +965,8 @@ class Monitor {
       for (size_t i = at; i < plen; ++i)
         if (p[i] != 0) { short_layout = false; break; }
     }
-    char buf[160];
+    // Worst case: four 47-character fields plus the fixed text = 199 bytes.
+    char buf[200];
     if (short_layout) {
       model_number = model_board;
       serial_number = serial;
