@@ -464,7 +464,7 @@ static void test_monitor_hint() {
   st[32] = 1;
   st[14] = 0x13; st[15] = 0x2D;
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
-  CHECK(std::isnan(m.stat_room_f) && m.stat_display_temp_raw == 0x4004 &&
+  CHECK(m.stat_room_f == 68.0f && m.stat_display_temp_raw == 0x4004 &&
         m.stat_heat_sp == 68 && m.stat_cool_sp == 75 && m.stat_rh == 41 &&
         m.stat_system_mode == 3 && m.stat_fan_setting == 1);
   CHECK(m.stat_status_us == 5000000);
@@ -472,6 +472,17 @@ static void test_monitor_hint() {
   CHECK(std::isnan(m.stat_value(m.stat_rh, 45000001, true, 20000000)));
   CHECK(std::isnan(m.stat_value(m.stat_rh, 5000000, false, 20000000)));
   CHECK(m.stat_value(m.stat_display_temp_raw, 45000000, true, 20000000) == 0x4004);
+  // Live CTK02 capture: display bytes 30:04 while its screen showed 67 F.
+  st[9] = 0x30; st[10] = 0x04;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 6000000));
+  CHECK(m.stat_room_f == 67.0f && m.stat_display_temp_raw == 0x3004);
+  st[9] = 0x38;  // 0x0438 -> 67.5 F
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 7000000));
+  CHECK(m.stat_room_f == 67.5f);
+  st[10] = 0x14;  // top nibble set: not a valid display temperature
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 8000000));
+  CHECK(std::isnan(m.stat_room_f));
+  st[9] = 0x40; st[10] = 0x04;
   CHECK(std::isnan(m.indoor_cfm) && m.indoor_type == "unknown");
   // Without the hint (plain sniffer) the same bytes from the furnace to the thermostat are furnace status.
   cn::Monitor s;

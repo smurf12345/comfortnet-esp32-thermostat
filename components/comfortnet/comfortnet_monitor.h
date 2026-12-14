@@ -233,8 +233,8 @@ class Monitor {
   std::string fault_history;             // 0x86 reply, null-separated ASCII entries
   float motor_rpm = NAN, motor_cfm = NAN;  // 0x1E DMA motor status reply
   // Thermostat status (0x82) and configuration (0x81), requested by the
-  // diagnostic node. The display-temperature encoding is retained raw until
-  // its scale is verified against the CTK02.
+  // diagnostic node. stat_display_temp_raw keeps the two display-temperature
+  // bytes in wire order (d[7]<<8 | d[8]); stat_room_f is the decoded value.
   float stat_room_f = NAN, stat_display_temp_raw = NAN, stat_rh = NAN;
   float stat_heat_sp = NAN, stat_cool_sp = NAN, stat_humidification_sp = NAN;
   std::string stat_temp_scale = "unknown";
@@ -917,6 +917,13 @@ class Monitor {
           ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw %s", wall.c_str(), raw);
       }
       stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
+      // Display Temperature (CmdRef Table 160, MDI bytes 7-8): 0000 wwwwwwww ffff,
+      // whole degrees F then sixteenths. The CTK02 sends it low byte first:
+      // 30:04 -> 0x0430 -> 67.0 F, matching its screen. Top nibble must be 0.
+      {
+        const uint16_t t = uint16_t(d[7] | (uint16_t(d[8]) << 8));
+        stat_room_f = (t & 0xF000) ? NAN : float(t) / 16.0f;
+      }
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
       if (n >= 6) stat_humidification_sp = d[5];
       if (n >= 29) stat_rh = d[28];
@@ -924,10 +931,10 @@ class Monitor {
       if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: display raw 0x%04X (%s) rh %.0f%% humidification target %u%% (%s) "
+               "THERMOSTAT STATUS: room %.1fF (display raw 0x%04X, %s) rh %.0f%% humidification target %u%% (%s) "
                "setpoints heat %.0f cool %.0f "
                "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
-               unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
+               stat_room_f, unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
                unsigned(stat_humidification_sp), stat_humidification_sp == 0 ? "disabled" : "enabled", stat_heat_sp,
                stat_cool_sp, d[6], d[2], stat_fan_setting, d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
