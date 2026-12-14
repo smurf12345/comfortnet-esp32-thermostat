@@ -89,10 +89,10 @@ script:
           switch (id(log_level).active_index().value_or(1)) {
             case 0:  // Debug: everything, raw frames per "Log every frame"
               break;
-            case 1:  // Updates: entity state changes + decoded bus changes, no raw frames
+            case 1:  // Updates: decoded bus changes + other components' debug lines, no raw frames
               bus = frames = node = ESPHOME_LOG_LEVEL_INFO;
               break;
-            case 2:  // Events: decoded bus events and warnings, no entity state lines
+            case 2:  // Events: decoded bus events and warnings only
               global = bus = frames = node = ESPHOME_LOG_LEVEL_INFO;
               break;
             default:  // Warnings only
@@ -195,6 +195,17 @@ interval:
               last_synced_setpoint_status_us = status_us;
             }
           }
+  # Indoor unit CONFIG menu poller (main 1, sub 0): read once after joining and then
+  # hourly, only while "Bus node: poll thermostat status" is ON. A rejected request
+  # (node busy) is retried on the next tick.
+  - interval: 60s
+    then:
+      - lambda: |-
+          static int64_t last_config_menu_us = 0;
+          if (!id(node_poll).state || !ctd::joined()) return;
+          const int64_t now = esp_timer_get_time();
+          if (last_config_menu_us && now - last_config_menu_us < int64_t(3600) * 1000000) return;
+          if (ctd::request_user_menu(0x02, 0x01, 0x00)) last_config_menu_us = now;
 
 switch:
   # OFF = silent, exactly like the sniffer. ON = join the bus as a Diagnostic
@@ -308,9 +319,13 @@ number:
 select:
   # How much goes to the log, changeable from Home Assistant without reflashing:
   #   Debug   - everything; raw frames as set by "Log every frame".
-  #   Updates - Home Assistant value changes plus decoded bus changes; no raw frames.
-  #   Events  - decoded bus events and warnings only; no entity state lines.
+  #   Updates - decoded bus changes plus other components' debug lines; no raw frames.
+  #   Events  - decoded bus events and warnings only.
   #   Warnings- problems only.
+  # The "[S][sensor]: 'name' >> value" lines are NOT device log lines: the
+  # ESPHome log viewer adds them from the Home Assistant state updates, so this
+  # select cannot hide them ("esphome logs --no-states" or
+  # ESPHOME_LOG_STATES=false does).
   - platform: template
     id: log_level
     name: "Log level"
@@ -578,6 +593,13 @@ button:
               std::isfinite(main) ? uint8_t(std::lround(main)) : 0,
               std::isfinite(sub) ? uint8_t(std::lround(sub)) : 0);
   - platform: template
+    name: "Fetch indoor unit config"
+    icon: mdi:cog-outline
+    on_press:
+      - lambda: |-
+          if (!ctd::request_user_menu(0x02, 0x01, 0x00))
+            ESP_LOGW("diag", "indoor unit config fetch rejected: join the bus node and let any current request finish");
+  - platform: template
     name: "Fetch indoor diagnostic faults"
     icon: mdi:history
     on_press:
@@ -650,7 +672,14 @@ sensor:
     name: "Bus node last polled"
     unit_of_measurement: s
     accuracy_decimals: 1
-    filters: *only_changed_numeric
+    # The coordinator polls our node every few seconds once joined.
+    # Reads 0 while traffic is normal and the real age once it is overdue, so
+    # Home Assistant only gets an update when something is wrong.
+    filters:
+      - lambda: |-
+          const float limit = 15.0f;
+          return x < limit ? 0.0f : x;
+      - delta: 0.0001
     update_interval: 5s
     lambda: return ctd::seconds_since_poll();
   - platform: template
@@ -658,21 +687,21 @@ sensor:
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
-    update_interval: 30s
+    update_interval: 300s     # statistic: 5-minute updates are plenty
     lambda: return ctd::polls_answered();
   - platform: template
     name: "Bus node reply time (avg)"
     unit_of_measurement: ms
     accuracy_decimals: 1
     filters: *only_changed_numeric
-    update_interval: 30s
+    update_interval: 300s     # statistic: 5-minute updates are plenty
     lambda: return ctd::reply_time_ms();
   - platform: template
     name: "Thermostat read requests answered"
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
-    update_interval: 30s
+    update_interval: 300s     # statistic: 5-minute updates are plenty
     lambda: return ctd::requests_answered();
   - platform: template
     name: "Thermostat read requests failed"
@@ -687,7 +716,14 @@ sensor:
     name: "Thermostat status age"
     unit_of_measurement: s
     accuracy_decimals: 0
-    filters: *only_changed_numeric
+    # Overdue after two poll intervals (when the "via stat" values go unknown).
+    # Reads 0 while traffic is normal and the real age once it is overdue, so
+    # Home Assistant only gets an update when something is wrong.
+    filters:
+      - lambda: |-
+          const float limit = 2.0f * ctd::node().request_every_s.load();
+          return x < limit ? 0.0f : x;
+      - delta: 0.0001
     update_interval: 15s
     lambda: return ctd::seconds_since_reply();
 
@@ -697,7 +733,7 @@ sensor:
     unit_of_measurement: ms
     accuracy_decimals: 1
     filters: *only_changed_numeric
-    update_interval: 30s
+    update_interval: 300s     # statistic: 5-minute updates are plenty
     lambda: return cn::node_value(0x01, 2);
   - platform: template
     name: "Thermostat polls unanswered"
@@ -710,7 +746,14 @@ sensor:
     name: "Thermostat last heard"
     unit_of_measurement: s
     accuracy_decimals: 1
-    filters: *only_changed_numeric
+    # Poll bursts for addr 01 are up to ~9 s apart (same limit as "Thermostat answering polls").
+    # Reads 0 while traffic is normal and the real age once it is overdue, so
+    # Home Assistant only gets an update when something is wrong.
+    filters:
+      - lambda: |-
+          const float limit = 12.0f;
+          return x < limit ? 0.0f : x;
+      - delta: 0.0001
     update_interval: 5s
     lambda: return cn::node_value(0x01, 5);
   # Address 02 can host different node types; its role comes from node-list 0x14.
@@ -755,6 +798,18 @@ sensor:
     update_interval: 5s
     lambda: |-
       float v = cn::monitor().indoor_status_menu_cfm;
+      if (std::isnan(v)) return {};
+      return v;
+  # Indoor unit CONFIG menu (main 1, sub 0), from the hourly poller or the fetch button.
+  - platform: template
+    name: "Indoor unit config input rate"
+    icon: mdi:fire
+    unit_of_measurement: "kBtu/h"
+    accuracy_decimals: 0
+    filters: *only_changed_numeric
+    update_interval: 15s
+    lambda: |-
+      float v = cn::monitor().indoor_config_input_kbtu;
       if (std::isnan(v)) return {};
       return v;
   - platform: template
@@ -1005,7 +1060,14 @@ sensor:
     name: "Bus silence"
     unit_of_measurement: s
     accuracy_decimals: 1
-    filters: *only_changed_numeric
+    # 5 s is where the monitor logs "BUS WAS SILENT".
+    # Reads 0 while traffic is normal and the real age once it is overdue, so
+    # Home Assistant only gets an update when something is wrong.
+    filters:
+      - lambda: |-
+          const float limit = 5.0f;
+          return x < limit ? 0.0f : x;
+      - delta: 0.0001
     update_interval: 5s
     lambda: return cn::bus_silence_s();
   - platform: template
@@ -1013,7 +1075,7 @@ sensor:
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
-    update_interval: 30s
+    update_interval: 300s     # statistic: 5-minute updates are plenty
     lambda: return float(cn::decoder().good);
   - platform: template
     name: "Bus bad frames"
@@ -1031,10 +1093,12 @@ sensor:
     lambda: return float(cn::queue_overflow());
   - platform: uptime
     name: "Sniffer uptime"
+    update_interval: 900s
     filters: *only_changed_numeric
   - platform: wifi_signal
     name: "Sniffer Wi-Fi signal"
-    filters: *only_changed_numeric
+    filters:
+      - delta: 3            # dBm; ignore normal 1-2 dBm jitter
     update_interval: 60s
 
 binary_sensor:
@@ -1131,6 +1195,25 @@ text_sensor:
     update_interval: 5s
     lambda: |-
       auto &value = cn::monitor().indoor_menu_software_version;
+      if (value.empty()) return {};
+      return value;
+  - platform: template
+    name: "Indoor unit config heat stages"
+    icon: mdi:fire-circle
+    filters: *only_changed_text
+    update_interval: 15s
+    lambda: |-
+      auto &value = cn::monitor().indoor_config_ht_stages;
+      if (value.empty()) return {};
+      return value;
+  # Text, not a number: blower motors can be fractional ("1/2", "3/4").
+  - platform: template
+    name: "Indoor unit config fan HP"
+    icon: mdi:fan
+    filters: *only_changed_text
+    update_interval: 15s
+    lambda: |-
+      auto &value = cn::monitor().indoor_config_fan_hp;
       if (value.empty()) return {};
       return value;
   # "off (listening only)" / "answering discovery" / "joined as 03" ...

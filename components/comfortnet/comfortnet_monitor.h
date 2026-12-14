@@ -219,6 +219,9 @@ class Monitor {
   float indoor_status_menu_cfm = NAN;
   std::string indoor_nonct_cl_kbtu, indoor_nonct_cl_trim, indoor_nonct_cl_profile;
   std::string indoor_nonct_cl_on, indoor_nonct_cl_off;
+  // Indoor unit CONFIG menu (main 1, sub 0): "HT STG MOD", "INPUT RATE 120 KBTU", "FAN HP 1".
+  std::string indoor_config_ht_stages, indoor_config_fan_hp;
+  float indoor_config_input_kbtu = NAN;
   // Indoor unit Diagnostics menu (main 2, sub 0): stored fault codes, compacted to
   // "1: B4 MOTOR TRIPS; 2: B6 MOTOR VOLTS; ..." (or "none") to fit a HA text sensor.
   std::string indoor_diag_faults;
@@ -789,6 +792,22 @@ class Monitor {
     if ((nt == 0x01 || nt == 0x02) && p[1] == 0x02 && p[2] == 0x00 && offset == 0 &&
         (text.compare(0, 4, "DIAG") == 0 || text.find("[auto]FAULT") != std::string::npos)) {
       indoor_diag_faults = user_menu_faults(text);
+    }
+    // Like identification, the reply may be stamped 01 or 02; the CONFIG title or its
+    // fields confirm it is the indoor unit's menu.
+    if ((nt == 0x01 || nt == 0x02) && p[1] == 0x01 && p[2] == 0x00 && offset == 0 &&
+        (text.compare(0, 6, "CONFIG") == 0 || text.find("[auto]INPUT RATE") != std::string::npos)) {
+      indoor_config_ht_stages = user_menu_field(text, "HT STG");
+      indoor_config_fan_hp = user_menu_field(text, "FAN HP");
+      const std::string rate = user_menu_field(text, "INPUT RATE");  // "120 KBTU"
+      char *end = nullptr;
+      const float kbtu = std::strtof(rate.c_str(), &end);
+      if (end != rate.c_str() && std::isfinite(kbtu)) {
+        indoor_config_input_kbtu = kbtu;
+      } else {
+        indoor_config_input_kbtu = NAN;
+        ESP_LOGW(TAG, "[%s] indoor CONFIG menu INPUT RATE is missing or not numeric", wall.c_str());
+      }
     }
     if (nt == 0x02 && p[1] == 0x04 && p[2] == 0x00) {
       indoor_setup_ht_trim = user_menu_selected_value(text, "HT TRM");
