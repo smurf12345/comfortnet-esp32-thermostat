@@ -154,8 +154,11 @@ interval:
                                     now >= status_us && now - status_us <= 2 * poll_interval_us;
           // Publish only when the value differs, so each status poll does not
           // log (and send to Home Assistant) the same states again.
+          // Compared by option index: Select::state is gone in newer ESPHome.
           auto sync_select = [](select::Select *s, const char *v) {
-            if (!s->has_state() || s->state != v) s->publish_state(v);
+            const auto want = s->index_of(v);
+            const auto have = s->active_index();
+            if (want.has_value() && (!have.has_value() || *have != *want)) s->publish_state(v);
           };
           auto sync_number = [](number::Number *n, float v) {
             if (!n->has_state() || n->state != v) n->publish_state(v);
