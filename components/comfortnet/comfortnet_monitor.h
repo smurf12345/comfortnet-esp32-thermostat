@@ -272,6 +272,36 @@ class Monitor {
     return value;
   }
 
+  std::map<uint32_t, std::vector<uint8_t>> last_frame_payload_;  // raw data-frame dedupe (log_all OFF)
+  std::map<uint32_t, std::string> last_line_;                    // decoded-line dedupe (log_all OFF)
+
+  static uint32_t control_key_(uint8_t src, uint8_t dst, uint8_t mt, uint8_t code) {
+    return (uint32_t(src) << 24) | (uint32_t(dst) << 16) | (uint32_t(mt) << 8) | code;
+  }
+
+  // True when log_all is OFF and this data frame's payload matches the last one
+  // seen for the same src/dst/node type/message type. Always records the payload,
+  // so turning log_all OFF later compares against current data, not stale data.
+  bool repeat_frame_(const Frame &f) {
+    const uint8_t plen = f.d[9];
+    const uint32_t key = (uint32_t(f.d[1]) << 24) | (uint32_t(f.d[0]) << 16) | (uint32_t(f.d[6]) << 8) | f.d[7];
+    std::vector<uint8_t> now(f.d + 10, f.d + 10 + plen);
+    auto &last = last_frame_payload_[key];
+    const bool same = last == now;
+    if (!same) last = std::move(now);
+    return same && !log_all;
+  }
+
+  // Same idea for decoded event lines: true when log_all is OFF and 'what detail'
+  // is unchanged for this key since it was last seen.
+  bool repeat_line_(uint32_t key, const char *what, const char *detail) {
+    std::string now = std::string(what) + " " + detail;
+    auto &last = last_line_[key];
+    const bool same = last == now;
+    if (!same) last = std::move(now);
+    return same && !log_all;
+  }
+
   void on_frame(const Frame &f) {
     const uint8_t dst = f.d[0], src = f.d[1], mt = f.d[7], cls = f.d[8], plen = f.d[9];
     const uint8_t *p = f.d + 10;
@@ -290,7 +320,10 @@ class Monitor {
 
     // ---- raw frame line (compatible with tools/trace_summary.py & replay_audit.py)
     const bool is_poll = cls == 0xA0 && mt == 0x00 && src == 0xFF && dst != 0x00;
-    if (log_all || cls == 0x20) {
+    // log_all OFF: data frames only, and only when the payload differs from the
+    // last one with the same source, destination, node type and message type.
+    const bool repeated_data = cls == 0x20 && repeat_frame_(f);
+    if (log_all || (cls == 0x20 && !repeated_data)) {
       char hx[MAX_FRAME * 3 + 4];
       to_hex(f.d, f.len, hx, sizeof(hx));
       const uint32_t ms = uint32_t(f.last_us / 1000);
@@ -549,6 +582,7 @@ class Monitor {
                    p[3] == 0 ? "auto" : p[3] == 1 ? "manual/on" : "unsupported", unsigned(p[3]));
         }
       }
+      if (repeat_line_(control_key_(src, dst, mt, p[0]), what, detail)) return;
       ESP_LOGI(TAG, "[%s] %s%s %s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(),
                (mt & 0x80) ? "reply: " : "", what, detail,
                src, node_name(src), dst, node_name(dst), hx);
@@ -570,8 +604,11 @@ class Monitor {
       snprintf(detail, sizeof(detail), "%.1f%%%s", demand,
                p[3] == 0 ? " (OFF)" : p[0] == 0x64 || p[0] == 0x65 ? (p[3] <= 0x3C ? " (stage 1)" : " (stage 2)") : "");
     }
-    ESP_LOGI(TAG, "[%s] %s%s %s refresh=%s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(), reply ? "reply: " : "", what,
-             detail, rf, src, node_name(src), dst, node_name(dst), hx);
+    // The refresh timer is left out of the comparison: the thermostat re-sends
+    // an unchanged demand with a new refresh value as a keep-alive.
+    if (!repeat_line_(control_key_(src, dst, mt, p[0]), what, detail))
+      ESP_LOGI(TAG, "[%s] %s%s %s refresh=%s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(), reply ? "reply: " : "", what,
+               detail, rf, src, node_name(src), dst, node_name(dst), hx);
     if (!reply && src == 0x01) {
       char buf[120];
       snprintf(buf, sizeof(buf), "%s %s %s", wall.c_str(), what, detail);
@@ -854,11 +891,14 @@ class Monitor {
       }
       if (!d[0] && !d[1]) hp_fault_logged_ = false;
     } else if (nt == 0x01 && n >= 11) {  // thermostat (only if something polls the stat)
-      if (plen > 15)
-        ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw p[8..15]=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X "
+      if (plen > 15) {
+        char raw[120];
+        snprintf(raw, sizeof(raw), "p[8..15]=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X "
                  "display MDI[7..8]=%02X:%02X time MDI[12..13]=%02X:%02X",
-                 wall.c_str(), p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
-                 d[7], d[8], d[12], d[13]);
+                 p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], d[7], d[8], d[12], d[13]);
+        if (!repeat_line_(0xFFFFFFFFu, "THERMOSTAT STATUS raw", raw))
+          ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw %s", wall.c_str(), raw);
+      }
       stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
       if (n >= 6) stat_humidification_sp = d[5];
@@ -1012,7 +1052,6 @@ class Monitor {
   std::string last_indoor_line_, last_hp_line_, last_stat_line_;
   bool defrost_hp_ = false, indoor_fault_logged_ = false, hp_fault_logged_ = false;
   uint8_t dma_mdi_ = 0, dma_start_ = 0;  // last 0x1D request, for decoding 0x1E replies
-
   void track_change(uint8_t src, uint8_t dst, uint8_t nt, uint8_t mt, const uint8_t *p, uint8_t plen) {
     if (mt == 0xFD && plen == 0) return;
     // nt (header byte 6) = type of the node that originated the data, so data

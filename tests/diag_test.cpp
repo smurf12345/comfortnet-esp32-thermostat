@@ -724,7 +724,32 @@ static void test_humidification_status() {
   printf("humidification status ok\n");
 }
 
+static void test_log_only_changes() {
+  // "Log every frame" OFF: a data frame or decoded line is a repeat only when it
+  // matches the last one for the same key; ON: nothing is ever a repeat.
+  cn::Monitor m;
+  m.log_all = false;
+  std::vector<uint8_t> p = {0x00, 0x02, 0x10, 0x84};
+  const Frame a = mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x87, 0x20, p, 1000000);
+  CHECK(!m.repeat_frame_(a));   // first sighting is logged
+  CHECK(m.repeat_frame_(a));    // identical payload is suppressed
+  p[3] = 0x85;
+  const Frame b = mk(0x01, 0xFF, 0x02, 0, 0, 0, 0x02, 0x87, 0x20, p, 2000000);
+  CHECK(!m.repeat_frame_(b));   // changed payload is logged
+  const Frame other = mk(0x02, 0xFF, 0x02, 0, 0, 0, 0x02, 0x87, 0x20, p, 3000000);
+  CHECK(!m.repeat_frame_(other));  // same payload to another address is its own key
+  CHECK(!m.repeat_line_(1, "HEAT", "50.0%") && m.repeat_line_(1, "HEAT", "50.0%"));
+  CHECK(!m.repeat_line_(1, "HEAT", "0.0% (OFF)") && !m.repeat_line_(2, "HEAT", "0.0% (OFF)"));
+  m.log_all = true;
+  CHECK(!m.repeat_frame_(b) && !m.repeat_line_(1, "HEAT", "0.0% (OFF)"));
+  // Payloads seen while ON are still remembered, so switching OFF compares with current data.
+  m.log_all = false;
+  CHECK(m.repeat_frame_(b));
+  printf("log only changes ok\n");
+}
+
 int main() {
+  test_log_only_changes();
   test_allow_list();
   test_captured_frames();
   test_silent_when_off();

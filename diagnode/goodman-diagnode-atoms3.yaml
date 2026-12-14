@@ -66,13 +66,44 @@ esp32:
   framework:
     type: esp-idf
 
+# "level" is the most detail the firmware is BUILT with. What is actually
+# printed is chosen at run time from Home Assistant with the "Log level" select
+# below (it overrides the levels here as soon as the device boots).
 logger:
+  id: logger_main
   level: DEBUG
   tx_buffer_size: 2048     # longest frame (185 bytes) is ~560 characters as hex
   logs:
     cn: DEBUG              # events, unanswered polls, summaries, decoded commands/status
-    cn.frame: DEBUG        # one line per frame; set to INFO to hide raw frames
+    cn.frame: DEBUG        # one line per frame
     diag: DEBUG            # the bus node: discovery, join, requests, warnings
+
+script:
+  # Applies the "Log level" preset. Per-tag levels win over the global level,
+  # so the three bus tags are set explicitly every time.
+  - id: apply_log_level
+    then:
+      - lambda: |-
+          int global = ESPHOME_LOG_LEVEL_DEBUG, bus = ESPHOME_LOG_LEVEL_DEBUG,
+              frames = ESPHOME_LOG_LEVEL_DEBUG, node = ESPHOME_LOG_LEVEL_DEBUG;
+          switch (id(log_level).active_index().value_or(1)) {
+            case 0:  // Debug: everything, raw frames per "Log every frame"
+              break;
+            case 1:  // Updates: entity state changes + decoded bus changes, no raw frames
+              bus = frames = node = ESPHOME_LOG_LEVEL_INFO;
+              break;
+            case 2:  // Events: decoded bus events and warnings, no entity state lines
+              global = bus = frames = node = ESPHOME_LOG_LEVEL_INFO;
+              break;
+            default:  // Warnings only
+              global = bus = frames = node = ESPHOME_LOG_LEVEL_WARN;
+              break;
+          }
+          auto *log = id(logger_main);
+          log->set_log_level(global);
+          log->set_log_level("cn", bus);
+          log->set_log_level("cn.frame", frames);
+          log->set_log_level("diag", node);
 
 api:
   reboot_timeout: 0s
@@ -105,8 +136,12 @@ interval:
           ctd::set_controls_enabled(id(control_writes).state);
           ctd::set_poll_interval_s(id(poll_interval).state);
           auto t = id(ha_time).now();
-          ctd::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"),
-                       id(log_all_frames).state);
+          // Every frame is logged only with the switch ON *and* "Log level" on
+          // Debug; otherwise the monitor logs data frames and decoded commands
+          // only when they differ from the previous one.
+          const bool every_frame = id(log_all_frames).state &&
+                                   id(log_level).active_index().value_or(1) == 0;
+          ctd::service(t.is_valid() ? t.strftime("%H:%M:%S") : std::string("--:--:--"), every_frame);
           static int64_t last_synced_mode_status_us = 0;
           static int64_t last_synced_setpoint_status_us = 0;
           auto &monitor = cn::monitor();
@@ -117,21 +152,29 @@ interval:
           const bool polling = ctd::node().requests_enabled.load();
           const bool status_fresh = polling && status_us && poll_interval_us > 0 &&
                                     now >= status_us && now - status_us <= 2 * poll_interval_us;
+          // Publish only when the value differs, so each status poll does not
+          // log (and send to Home Assistant) the same states again.
+          auto sync_select = [](select::Select *s, const char *v) {
+            if (!s->has_state() || s->state != v) s->publish_state(v);
+          };
+          auto sync_number = [](number::Number *n, float v) {
+            if (!n->has_state() || n->state != v) n->publish_state(v);
+          };
           if (status_fresh) {
             if (status_us != last_synced_mode_status_us) {
               switch (monitor.stat_system_mode) {
-                case 0: id(system_mode_write).publish_state("Off"); break;
-                case 1: id(system_mode_write).publish_state("Cool"); break;
+                case 0: sync_select(id(system_mode_write), "Off"); break;
+                case 1: sync_select(id(system_mode_write), "Cool"); break;
                 case 2:
-                case 4: id(system_mode_write).publish_state("Auto"); break;
-                case 3: id(system_mode_write).publish_state("Heat"); break;
-                case 5: id(system_mode_write).publish_state("Backup (read-only)"); break;
+                case 4: sync_select(id(system_mode_write), "Auto"); break;
+                case 3: sync_select(id(system_mode_write), "Heat"); break;
+                case 5: sync_select(id(system_mode_write), "Backup (read-only)"); break;
                 default: break;
               }
               switch (monitor.stat_fan_setting) {
-                case 0: id(fan_mode_write).publish_state("Auto"); break;
-                case 1: id(fan_mode_write).publish_state("On"); break;
-                case 2: id(fan_mode_write).publish_state("Occupied On (read-only)"); break;
+                case 0: sync_select(id(fan_mode_write), "Auto"); break;
+                case 1: sync_select(id(fan_mode_write), "On"); break;
+                case 2: sync_select(id(fan_mode_write), "Occupied On (read-only)"); break;
                 default: break;
               }
               last_synced_mode_status_us = status_us;
@@ -140,12 +183,12 @@ interval:
               const float heat = monitor.stat_heat_sp;
               const float cool = monitor.stat_cool_sp;
               if (std::isfinite(heat) && heat >= 50 && heat <= 90)
-                id(heat_setpoint_write).publish_state(heat);
+                sync_number(id(heat_setpoint_write), heat);
               if (std::isfinite(cool) && cool >= 60 && cool <= 90)
-                id(cool_setpoint_write).publish_state(cool);
+                sync_number(id(cool_setpoint_write), cool);
               const float humidification = monitor.stat_humidification_sp;
               if (std::isfinite(humidification) && humidification >= 0 && humidification <= 100)
-                id(humidification_setpoint_write).publish_state(humidification);
+                sync_number(id(humidification_setpoint_write), humidification);
               last_synced_setpoint_status_us = status_us;
             }
           }
@@ -178,8 +221,10 @@ switch:
     icon: mdi:thermostat
     optimistic: true
     restore_mode: ALWAYS_OFF
-  # ON: log every frame (polls and ACKs too). OFF: log only data frames;
-  # all timing statistics are still measured either way.
+  # ON (and "Log level" = Debug): log every frame, polls and ACKs too.
+  # OFF: log only data frames and decoded commands whose content changed
+  # since the last one; repeats are skipped. All timing statistics are still
+  # measured either way.
   - platform: template
     id: log_all_frames
     name: "Log every frame"
@@ -258,6 +303,26 @@ number:
       - lambda: ctd::set_humidification_setpoint_pct(x);
 
 select:
+  # How much goes to the log, changeable from Home Assistant without reflashing:
+  #   Debug   - everything; raw frames as set by "Log every frame".
+  #   Updates - Home Assistant value changes plus decoded bus changes; no raw frames.
+  #   Events  - decoded bus events and warnings only; no entity state lines.
+  #   Warnings- problems only.
+  - platform: template
+    id: log_level
+    name: "Log level"
+    icon: mdi:math-log
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "Updates"
+    options:
+      - "Debug"
+      - "Updates"
+      - "Events"
+      - "Warnings"
+    on_value:
+      - script.execute: apply_log_level
   - platform: template
     id: user_menu_target
     name: "User menu: target"
@@ -320,7 +385,9 @@ select:
       - "15%"
     lambda: |-
       const auto &value = cn::monitor().indoor_setup_ht_trim;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
@@ -336,7 +403,9 @@ select:
       - "30"
     lambda: |-
       const auto &value = cn::monitor().indoor_setup_ht_on;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
@@ -352,7 +421,9 @@ select:
       - "180"
     lambda: |-
       const auto &value = cn::monitor().indoor_setup_ht_off;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
@@ -366,7 +437,9 @@ select:
       - "4"
     lambda: |-
       const auto &value = cn::monitor().indoor_setup_ht_adj;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
@@ -383,7 +456,9 @@ select:
       - "60 kBTU"
     lambda: |-
       const auto &value = cn::monitor().indoor_nonct_cl_kbtu;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value + " kBTU";
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
@@ -404,7 +479,9 @@ select:
       - "15%"
     lambda: |-
       const auto &value = cn::monitor().indoor_nonct_cl_trim;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
@@ -418,7 +495,9 @@ select:
       - "D"
     lambda: |-
       const auto &value = cn::monitor().indoor_nonct_cl_profile;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
@@ -432,7 +511,9 @@ select:
       - "30"
     lambda: |-
       const auto &value = cn::monitor().indoor_nonct_cl_on;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
@@ -446,7 +527,9 @@ select:
       - "120"
     lambda: |-
       const auto &value = cn::monitor().indoor_nonct_cl_off;
-      if (value.empty()) return {};
+      static std::string last;
+      if (value.empty() || value == last) return {};
+      last = value;
       return value;
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
@@ -980,6 +1063,13 @@ text_sensor:
   - platform: template
     name: "Selected user menu"
     icon: mdi:book-open-page-variant
+    # Publish (and log) a text value only when it changed.
+    filters: &only_changed_text
+      - lambda: |-
+          static std::string last_state;
+          if (x == last_state) return {};
+          last_state = x;
+          return x;
     update_interval: 5s
     lambda: |-
       uint8_t target = 0x02;
@@ -1006,6 +1096,7 @@ text_sensor:
   - platform: template
     name: "Indoor unit diagnostic faults"
     icon: mdi:history
+    filters: *only_changed_text
     update_interval: 5s
     lambda: |-
       // Parsed from Menu > ComfortNet User Menu > Indoor Unit > Diagnostics (main 2, sub 0).
@@ -1015,6 +1106,7 @@ text_sensor:
   - platform: template
     name: "Indoor unit menu model number"
     icon: mdi:identifier
+    filters: *only_changed_text
     update_interval: 5s
     lambda: |-
       auto &value = cn::monitor().indoor_menu_model_number;
@@ -1023,6 +1115,7 @@ text_sensor:
   - platform: template
     name: "Indoor unit menu serial number"
     icon: mdi:barcode
+    filters: *only_changed_text
     update_interval: 5s
     lambda: |-
       auto &value = cn::monitor().indoor_menu_serial_number;
@@ -1031,6 +1124,7 @@ text_sensor:
   - platform: template
     name: "Indoor unit menu software version"
     icon: mdi:application-cog
+    filters: *only_changed_text
     update_interval: 5s
     lambda: |-
       auto &value = cn::monitor().indoor_menu_software_version;
@@ -1040,12 +1134,7 @@ text_sensor:
   - platform: template
     name: "Bus node status"
     icon: mdi:lan
-    filters: &only_changed_text
-      - lambda: |-
-          static std::string last_state;
-          if (x == last_state) return {};
-          last_state = x;
-          return x;
+    filters: *only_changed_text
     update_interval: 5s
     lambda: return ctd::status();
   - platform: template
