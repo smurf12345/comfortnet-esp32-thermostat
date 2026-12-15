@@ -26,14 +26,14 @@ Unlike the sniffer, this firmware has a UART TX pin. What it is able to put on t
 | Discovery reply (`F9`), Set Address acknowledgement (`FA`) | joining, only after the coordinator's own discovery broadcast |
 | ACK (class `A0`) | ~105 ms after a poll or a data frame addressed to it |
 | Node ID (`FB`), node list echo (`94`), `85`, shared-data echo (`FD`) | only as answers to the coordinator's questions |
-| Get status (`02`), empty payload, to the coordinator, routed to node type `01` | once per poll interval, only with the poll switch ON |
+| Get config (`01`) / get status (`02`), empty payload, to the coordinator, routed to node type `01` | only with the poll switch ON: once after joining, then status every poll interval and config hourly |
 | Set-control command (`03`), addressed directly to thermostat `01` | only when **Thermostat: allow setting writes** is ON, and only for the settings below |
-| User-menu fetch (`41`), wildcard or specific Main Menu | read-only; supports thermostat `01`, furnace `02`, air-handler `03`, and heat-pump `05` node types |
+| User-menu fetch (`41`), wildcard or specific Main Menu | read-only; supports thermostat `01`, furnace `02`, air-handler `03`, and heat-pump `05` node types. With the poll switch ON, furnace menus `1`–`6` are read once after joining, the Status Menu (`5`) every poll interval, and the CONFIG and DIAG menus (`1`, `2`) hourly |
 
 **Fetch all user menus** requests the wildcard title list from each supported node type. For every
 returned title, the diagnostic node then requests Main Menus `01` through the count of titles found
 (up to the protocol's 10-menu limit), probing Sub Menu `00` through `0A` for each one. The scan is
-read-only and yields between requests when a thermostat status poll is due. A non-existent submenu
+read-only and yields to the scheduled reads, which always go first. A non-existent submenu
 may take up to 20 seconds to time out, so a complete scan can take several minutes.
 
 Each `C1` response is decoded and retained in RAM by node type, Main Menu, Sub Menu, and fetch offset.
@@ -136,9 +136,12 @@ More built-in manners:
   else fails to build. It only answers a discovery meant for any node (filter `00`) or for its own type,
   so it stays out of the way while the furnace is looking for its thermostat after a power cycle.
 - **Gives up politely.** 8 discovery replies in a row without an address: stops answering discovery
-  for 10 minutes. 3 status requests in a row without an answer: stops asking for 10 minutes.
-- **Listens before talking.** If bytes are arriving when a reply is due it waits, and skips the reply
-  rather than collide.
+  for 10 minutes. 3 thermostat reads in a row without an answer: stops asking for 10 minutes.
+- **One request at a time.** Every read waits for our next poll, and a new one is only sent once
+  the previous one is answered or has timed out (20 s).
+- **Listens before talking.** Every packet waits until the bus has been quiet for 100 ms (the
+  CT-485 minimum inter-packet delay). If that has not happened within 300 ms of the due time, the
+  reply is skipped rather than squeezed in.
 
 ## Flashing
 
@@ -200,9 +203,26 @@ What else can happen here:
 
 ### Stage 2: read (turn on "Bus node: poll thermostat status")
 
-At least 15 seconds after joining, the node first reads the thermostat's display-scale configuration
-(`01` request / `81` reply), then requests status (`02` / `82`). Status repeats at the selected poll
-interval; configuration is refreshed every 10 minutes. Example log:
+At least 15 seconds after joining (or when the switch is turned ON), the node **primes**: it reads
+everything it feeds once, one request at a time, so every entity gets a value:
+
+| Order | Request | Fills |
+|---|---|---|
+| 1 | thermostat config (`01` / `81`) | display scale |
+| 2 | thermostat status (`02` / `82`) | room temperature + humidity, setpoints, system/fan mode, clock |
+| 3 | furnace menu `5` (Status Menu) | Status Menu mode, Status Menu CFM |
+| 4 | furnace menu `2` (DIAG) | Indoor unit diagnostic faults |
+| 5 | furnace menu `3` (identification) | menu model / serial number / software version |
+| 6 | furnace menu `1` (CONFIG) | input rate, heat stages, fan HP |
+| 7 | furnace menu `4` (set-up) | HT trim / ON / OFF / adjustment |
+| 8 | furnace menu `6` (Non-CT AC) | CL kBTU / trim / profile / ON / OFF |
+
+After that, every **Bus node: poll interval** it reads the values that change while the system runs:
+thermostat status and furnace Status Menu. Hourly it re-reads thermostat config and furnace menus
+`1` and `2`. Identification, set-up and Non-CT AC values only change when someone edits them, so
+they are read at priming only (press their **Fetch** button to refresh). The lists are
+`PRIME_REQUESTS`, `FAST_REQUESTS` and `SLOW_REQUESTS` in `components/comfortnet_diag/comfortnet_diag.h`.
+Example log:
 
 ```
 [cn.frame] ... <<< FF:03:02:02:01:00:1E:01:20:00:68:A5     configuration request (address 03)
@@ -216,9 +236,8 @@ The humidity and setpoint **(via stat)** sensors fill in. The selected display s
 word are exposed separately; room temperature remains unavailable until its encoding is confirmed
 against the thermostat display. In this example `p[14..15]` (`13:2D`) is 19:45, not temperature.
 Values expire after two poll intervals and clear immediately when polling is switched off.
-Configuration is read at the beginning of polling and every 10 minutes; **Thermostat read requests
-answered** counts both status and configuration replies, while **Thermostat status age** tracks only
-status replies.
+**Thermostat read requests answered** counts every answered read (thermostat and furnace menus),
+while **Thermostat status age** tracks only thermostat status replies.
 
 Three outcomes are possible, and the node tells them apart:
 
@@ -227,8 +246,8 @@ Three outcomes are possible, and the node tells them apart:
    The monitor decodes it anyway, so the sensors still work; the log says so once
    (`... the coordinator does not relay the answer to us (values still decoded)`).
 3. **Not answered** (`no answer to request 02 for node type 01`, or `coordinator answered our 02 with
-   15`): after three in a row the node pauses requests for 10 minutes and the status shows
-   `joined as 03 (requests paused)`. Turn the poll switch OFF and send the log with
+   15`): after three in a row the node pauses requests for 10 minutes (then primes again) and the
+   status shows `joined as 03 (requests paused)`. Unanswered furnace menus do not count towards this. Turn the poll switch OFF and send the log with
    "Log every frame" ON; the frames around the request show what the furnace did with it.
 
 Once it works, set **Bus node: poll interval** to taste (15 to 600 s, default 60).
@@ -267,9 +286,9 @@ was switched OFF stays OFF.
 | Entity | Meaning |
 |---|---|
 | switch **Bus node: join network** | OFF = silent. ON = join and answer polls |
-| switch **Bus node: poll thermostat status** | ON = send the status request every interval |
+| switch **Bus node: poll thermostat status** | ON = prime once, then read thermostat status + furnace Status Menu every interval |
 | switch **Thermostat: allow setting writes** | default OFF (including after reboot); gates all thermostat settings |
-| number **Bus node: poll interval** | seconds between status requests (15 to 600) |
+| number **Bus node: poll interval** | seconds between the fast reads (15 to 600) |
 | numbers/selects **Thermostat: … command** | heat/cool setpoints, system/fan modes, and humidification target |
 | button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
 | button **Bus node: log summary** | one log line with all node counters |

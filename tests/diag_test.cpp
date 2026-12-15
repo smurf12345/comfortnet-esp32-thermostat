@@ -144,6 +144,8 @@ static void test_allow_list() {
   Out menu; ctd::build(menu, ctd::COORD, 3, 2, 0x02, 0x05, 0x00, 0x41, 0x20, menu_q, sizeof(menu_q), "menu");
   CHECK(ctd::allowed_out(menu));
   menu.d[12] = 0x0A;
+  CHECK(!ctd::allowed_out(menu));   // a sub menu needs a main menu
+  menu.d[11] = 0x01;
   CHECK(ctd::allowed_out(menu));
   menu.d[12] = 0x0B;
   CHECK(!ctd::allowed_out(menu));
@@ -347,13 +349,40 @@ static void test_thermostat_settings() {
 
 // One read-only request cycle. relay: the coordinator passes the thermostat's answer on to us.
 // overheard: the thermostat's own answer (01 -> FF) is seen on the bus.
-static void request_cycle(Bus &b, bool relay, bool overheard, uint8_t request_mt = 0x02) {
-  const uint32_t sent0 = b.nd.st.requests_sent;
-  for (int i = 0; i < 40 && b.nd.st.requests_sent == sent0; ++i) { b.poll(0x03); b.run(2000); }
-  CHECK(b.nd.st.requests_sent == sent0 + 1);
-  if (!(b.last().d[7] == request_mt && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
+static bool is_read_request(const Out &o) {
+  return o.d[8] == 0x20 && (o.d[7] == 0x01 || o.d[7] == 0x02 || o.d[7] == 0x41);
+}
+
+// Polls until the node transmits its next read request and returns it.
+// The coordinator polls us every 2 s.
+static Out next_request(Bus &b) {
+  const size_t from = b.sent.size();
+  for (int i = 0; i < 60; ++i) {
+    b.poll(0x03); b.run(300);
+    for (size_t k = from; k < b.sent.size(); ++k)
+      if (is_read_request(b.sent[k].o)) { CHECK(k == b.sent.size() - 1); return b.sent[k].o; }
+    b.run(1700);
+  }
+  CHECK(false);
+  return Out();
+}
+
+// The coordinator ACKs a user-menu read; answered: it relays the menu back.
+static void menu_cycle(Bus &b, const Out &q, bool answered) {
+  CHECK(q.d[7] == 0x41 && q.d[0] == 0xFF && q.d[3] == 0x02 && q.d[9] == 6);
+  b.run(400); b.coord_ack(0x03, 0x02, q.d[4], 0x00, 0x41); b.run(300);
+  if (answered) {
+    const std::vector<uint8_t> menu = {0x01, q.d[11], q.d[12], 0x00, 0x00, 0xF0, 0xB6, 'M', 0xB7};
+    b.rx(mk(0x03, 0xFF, 0x02, 0x02, q.d[4], 0x00, q.d[4], 0xC1, 0x20, menu, b.now)); b.run(300);
+  } else {
+    for (int k = 0; k < 8; ++k) { b.poll(0x03); b.run(3000); }   // > request timeout
+  }
+}
+
+// The thermostat read q just went out: the coordinator ACKs it, then the answer
+// is overheard and/or relayed.
+static void stat_cycle(Bus &b, const Out &q, uint8_t request_mt, bool relay, bool overheard) {
   // FF <- 03, routed by node type to the thermostat: hdr 02 01 00, get message, no payload.
-  const Out &q = b.last();
   const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, 0x1E, request_mt, 0x20, 0x00};
   CHECK(q.len == 12 && memcmp(q.d, want, 10) == 0);
   b.run(400);
@@ -378,6 +407,112 @@ static void request_cycle(Bus &b, bool relay, bool overheard, uint8_t request_mt
   }
 }
 
+static void request_cycle(Bus &b, bool relay, bool overheard, uint8_t request_mt = 0x02, bool answer_menus = true) {
+  // Indoor-unit menu reads come between thermostat reads; answer them (or let them time out) on the way.
+  Out q = next_request(b);
+  while (q.d[7] == 0x41) { menu_cycle(b, q, answer_menus); q = next_request(b); }
+  stat_cycle(b, q, request_mt, relay, overheard);
+}
+
+// Answers whatever read the node sends next and returns it.
+static Out answer_next(Bus &b) {
+  const Out q = next_request(b);
+  if (q.d[7] == 0x41) menu_cycle(b, q, true);
+  else stat_cycle(b, q, q.d[7], true, false);
+  return q;
+}
+
+static bool is_req(const Out &q, const ctd::Req &r) {
+  return q.d[7] == r.mt && q.d[4] == r.target && (r.mt != 0x41 || (q.d[11] == r.main && q.d[12] == r.sub));
+}
+
+static void test_poll_lists() {
+  Bus b;
+  b.nd.enabled = true; b.nd.requests_enabled = true; b.nd.request_every_s = 30;
+  b.nd.cfg.slow_every_us = 150000 * MS;
+  CHECK(b.join(0x03) == 0x03);
+  // Priming: every read in PRIME_REQUESTS once, in that order.
+  int64_t t_prime = 0;
+  for (const ctd::Req &r : ctd::PRIME_REQUESTS) {
+    const Out q = answer_next(b);
+    CHECK(is_req(q, r));
+    if (!t_prime) t_prime = b.sent.back().at;
+  }
+  CHECK(b.nd.st.request_replies == sizeof(ctd::PRIME_REQUESTS) / sizeof(ctd::PRIME_REQUESTS[0]));
+  CHECK(b.nd.st.request_timeouts == 0 && b.nd.scheduled_requests() <= 2);
+  // Then FAST_REQUESTS once per poll interval. Reads are queued exactly 30 s apart
+  // and go out on our next poll (every ~2.3 s here), so allow that much either way.
+  int64_t prev_at = t_prime;
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    int64_t first_at = 0;
+    for (const ctd::Req &r : ctd::FAST_REQUESTS) {
+      const Out q = answer_next(b);
+      CHECK(is_req(q, r));
+      if (!first_at) first_at = b.sent.back().at;
+    }
+    CHECK(first_at - prev_at >= 27500 * MS && first_at - prev_at <= 32500 * MS);
+    prev_at = first_at;
+  }
+  // SLOW_REQUESTS join the fast ones once slow_every_us has passed.
+  bool saw_slow[3] = {};
+  for (int i = 0; i < 30; ++i) {
+    const Out q = answer_next(b);
+    for (size_t k = 0; k < 3; ++k) saw_slow[k] |= is_req(q, ctd::SLOW_REQUESTS[k]) && b.sent.back().at - t_prime >= 150000 * MS;
+  }
+  CHECK(saw_slow[0] && saw_slow[1] && saw_slow[2]);
+  CHECK(b.nd.st.request_timeouts == 0 && b.nd.st.duplicate_requests == 0);
+
+  // A manual fetch waits behind scheduled reads but is not lost.
+  CHECK(b.nd.request_user_menu(0x02, 0x07, 0x00));
+  CHECK(!b.nd.request_user_menu(0x02, 0x08, 0x00));   // mailbox holds one until the bus task takes it
+  b.run(1);
+  CHECK(b.nd.manual_requests() == 1);
+  bool saw_manual = false;
+  for (int i = 0; i < 6 && !saw_manual; ++i) saw_manual = is_req(answer_next(b), ctd::Req{0x41, 0x02, 7, 0});
+  CHECK(saw_manual && b.nd.manual_requests() == 0);
+
+  // Poll switch OFF: scheduled reads stop. ON again: everything is read again.
+  b.nd.requests_enabled = false; b.run(10);
+  CHECK(b.nd.scheduled_requests() == 0);
+  for (int k = 0; k < 20; ++k) { b.poll(0x03); b.run(3000); }   // lets an in-flight read finish
+  const uint32_t n = b.nd.st.requests_sent;
+  for (int k = 0; k < 20; ++k) { b.poll(0x03); b.run(3000); }
+  CHECK(b.nd.st.requests_sent == n);
+  b.nd.requests_enabled = true;
+  for (const ctd::Req &r : ctd::PRIME_REQUESTS) CHECK(is_req(answer_next(b), r));
+  printf("poll lists ok\n");
+}
+
+static void test_inter_packet_gap() {
+  Bus b;
+  b.nd.enabled = true;
+  CHECK(b.join(0x03) == 0x03);
+  // Normal case: the poll ACK goes out reply_delay (105 ms) after the poll.
+  b.poll(0x03); const int64_t t_poll = b.now; b.run(300);
+  CHECK(b.sent.back().at - t_poll == 105 * MS);
+  // Another frame ends 40 ms after our poll: we wait until the bus has been quiet for 100 ms.
+  b.poll(0x03); const int64_t t_poll2 = b.now; b.run(40);
+  std::vector<uint8_t> p = {0x00, 0x00, 0x00};
+  p.insert(p.end(), COORD_ID, COORD_ID + 14);
+  b.rx(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x00, 0xA0, p, b.now));   // poll for the thermostat
+  const int64_t t_other = b.now;
+  b.run(300);
+  CHECK(b.sent.back().at > t_poll2 && b.sent.back().at - t_other == 100 * MS);
+  CHECK(b.nd.next_deadline() == INT64_MAX);
+  // Traffic that never leaves 100 ms of quiet in time: the ACK is skipped, not squeezed in.
+  const uint32_t skips = b.nd.st.busy_skips;
+  const size_t sent = b.sent.size();
+  b.poll(0x03);
+  for (int i = 0; i < 10; ++i) { b.run(60); b.rx(mk(0x01, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x00, 0xA0, p, b.now)); }
+  b.run(300);
+  CHECK(b.sent.size() == sent && b.nd.st.busy_skips == skips + 1);
+  // After our own transmission the same 100 ms applies.
+  b.run(1000);
+  b.poll(0x03); b.run(300);
+  CHECK(b.sent.size() == sent + 1);
+  printf("inter-packet gap ok\n");
+}
+
 static void test_requests() {
   Bus b;
   b.nd.enabled = true; b.nd.requests_enabled = true; b.nd.request_every_s = 30;
@@ -388,14 +523,19 @@ static void test_requests() {
   b.nd.drop(b.now, "test: start over at address 03"); b.run(100);
   CHECK(b.join(0x03) == 0x03);
 
-  request_cycle(b, true, false, 0x01);  // one read-only thermostat config query first
+  request_cycle(b, true, false, 0x01);  // priming starts with the thermostat config
   CHECK(b.nd.st.request_replies == 1 && b.nd.st.request_timeouts == 0);
-  request_cycle(b, true, false);
+  int64_t t_prime = 0;
+  for (const Sent &s : b.sent) if (s.o.d[7] == 0x01 && s.o.d[8] == 0x20) t_prime = s.at;
+  request_cycle(b, true, false);        // then its status, then the indoor unit menus
   CHECK(b.nd.st.request_replies == 2 && b.nd.st.request_timeouts == 0);
-  // The next one comes ~30 s later, not sooner.
-  const int64_t t0 = b.now;
+  // The next status read comes one poll interval (30 s) after priming, not sooner
+  // (less the up to 2.3 s a queued read waits for our next poll).
   request_cycle(b, true, true);
-  CHECK(b.nd.st.request_replies == 3 && b.now - t0 > 24000 * MS);
+  CHECK(b.nd.st.request_timeouts == 0);
+  int64_t t_status = 0;
+  for (const Sent &s : b.sent) if (s.o.d[7] == 0x02 && s.o.d[8] == 0x20) t_status = s.at;
+  CHECK(t_status - t_prime >= 27500 * MS);
 
   // Answer visible on the bus but not relayed: counted as answered, no failure, no pause.
   for (int i = 0; i < 4; ++i) {
@@ -404,27 +544,29 @@ static void test_requests() {
   }
   CHECK(b.nd.st.request_unrelayed == 4 && b.nd.st.request_timeouts == 0 && b.nd.st.request_pauses == 0);
 
-  // No answer at all: three timeouts in a row, then the node stops asking for 10 minutes.
+  // No answer at all (menus neither): three thermostat timeouts in a row, then the
+  // node stops asking for 10 minutes. Unanswered menus in between do not reset the count.
   for (int i = 0; i < 3; ++i) {
-    request_cycle(b, false, false);
+    request_cycle(b, false, false, 0x02, false);
     for (int k = 0; k < 8; ++k) { b.poll(0x03); b.run(3000); }
   }
-  CHECK(b.nd.st.request_timeouts == 3 && b.nd.st.request_pauses == 1 && b.nd.requests_paused(b.now));
+  CHECK(b.nd.st.request_pauses == 1 && b.nd.requests_paused(b.now));
+  CHECK(b.nd.scheduled_requests() == 0);
   const uint32_t n = b.nd.st.requests_sent;
   for (int k = 0; k < 100; ++k) { b.poll(0x03); b.run(3000); }   // 5 minutes
   CHECK(b.nd.st.requests_sent == n && b.nd.state == State::ADDRESSED);
-  // Switching requests off and on again clears the pause.
+  // Switching requests off and on again clears the pause and primes again.
   b.nd.requests_enabled = false; b.poll(0x03); b.run(3000);
   b.nd.requests_enabled = true;
-  request_cycle(b, true, false);
-  CHECK(b.nd.st.requests_sent == n + 1 && !b.nd.requests_paused(b.now));
+  request_cycle(b, true, false, 0x01);
+  CHECK(b.nd.st.requests_sent > n && !b.nd.requests_paused(b.now));
 
   // A refusal (NAK) from the coordinator counts as a failure too.
   const uint32_t naks0 = b.nd.st.request_naks;
-  for (int i = 0; i < 40 && b.nd.st.requests_sent == n + 1; ++i) { b.poll(0x03); b.run(2000); }
-  if (!(b.last().d[7] == 0x02 && b.last().d[8] == 0x20)) { b.poll(0x03); b.run(300); }
+  CHECK(next_request(b).d[7] == 0x02);
   b.run(400); b.coord_ack(0x03, 0x02, 0x01, 0x00, 0x02, 0x15); b.run(300);
-  CHECK(b.nd.st.request_naks == naks0 + 1 && b.nd.outbox_size() == 0);
+  CHECK(b.nd.st.request_naks == naks0 + 1);
+  CHECK(is_req(next_request(b), ctd::REQ_MENU_STATUS));   // moves on; the refused read is not retried
 
   // Not polled for 30 s: gives the address up and waits for the next discovery.
   b.run(31000);
@@ -759,7 +901,7 @@ static void test_user_menu_fetch_expands_titles() {
   b.poll(0x03); b.run(300);
   CHECK(b.last().d[7] == 0x41 && b.last().d[10] == 0x01 &&
         b.last().d[11] == 0x01 && b.last().d[12] == 0x00);
-  CHECK(b.nd.pending_user_menu_targets_.size() == 21);
+  CHECK(b.nd.manual_requests() == 21);
   b.coord_ack(0x03, 0x02, 0x05, 0x00, 0x41); b.run(100);
   const std::vector<uint8_t> main_1_sub_0 = {0x01, 0x01, 0x00, 0x00, 0x00, 0xF0,
                                              0xB6, 'M', 'A', 'I', 'N', 0xB7};
@@ -865,6 +1007,8 @@ int main() {
   test_join_and_poll();
   test_thermostat_settings();
   test_requests();
+  test_poll_lists();
+  test_inter_packet_gap();
   test_join_backoff();
   test_monitor_hint();
   test_stale_request_hint();

@@ -15,9 +15,12 @@
 //   * holds its own frames until the coordinator polls it, then sends one;
 //   * rejoins if the coordinator stops polling it for 30 s.
 //
-// What it asks (routed through the coordinator by node type):
+// What it asks (routed through the coordinator by node type), one at a time,
+// from the PRIME / FAST / SLOW request lists below:
 //   FF<-addr  hdr 02 01 00  msg 02  (get status of node type 01 = thermostat)
 //   FF<-addr  hdr 02 01 00  msg 01  (get config of node type 01 = thermostat)
+//   FF<-addr  hdr 02 02 00  msg 41  (get user-menu level of node type 02 = furnace)
+// Every packet waits for 100 ms of bus quiet (CT-485 Physical §10.5).
 // Replies are decoded by comfortnet_monitor.h. Status temperature is retained
 // raw; the scale flag is reported but not used to guess its numeric conversion.
 //
@@ -67,12 +70,43 @@ constexpr uint8_t CTL_FAN_MODE = 0x07;
 constexpr uint8_t CTL_HUMIDIFICATION_SETPOINT = 0x5E;
 constexpr int64_t MS = 1000;
 
+constexpr uint8_t FURNACE_TYPE = 0x02;  // indoor unit (gas furnace); its user menus
+
+// One read-only request: thermostat config/status, or one user-menu level.
+struct Req {
+  uint8_t mt;      // 0x01 get config, 0x02 get status, 0x41 get user menu
+  uint8_t target;  // node type the coordinator routes it to
+  uint8_t main;    // user menu only
+  uint8_t sub;     // user menu only
+  bool operator==(const Req &o) const { return mt == o.mt && target == o.target && main == o.main && sub == o.sub; }
+};
+constexpr Req REQ_STAT_CONFIG = {0x01, STAT_TYPE, 0, 0};     // display scale
+constexpr Req REQ_STAT_STATUS = {0x02, STAT_TYPE, 0, 0};     // room temp + RH, setpoints, mode, fan, clock
+constexpr Req REQ_MENU_CONFIG = {0x41, FURNACE_TYPE, 1, 0};  // input rate, heat stages, fan HP
+constexpr Req REQ_MENU_DIAG = {0x41, FURNACE_TYPE, 2, 0};    // fault list
+constexpr Req REQ_MENU_IDENT = {0x41, FURNACE_TYPE, 3, 0};   // model, serial, software version
+constexpr Req REQ_MENU_SETUP = {0x41, FURNACE_TYPE, 4, 0};   // HT trim / on / off / adjustment
+constexpr Req REQ_MENU_STATUS = {0x41, FURNACE_TYPE, 5, 0};  // Status Menu mode + CFM
+constexpr Req REQ_MENU_NONCT = {0x41, FURNACE_TYPE, 6, 0};   // Non-CT AC settings
+
+// Once after joining (and whenever the poll switch is turned on): one read of
+// everything this node feeds, so every entity has a value. Fast-changing first.
+constexpr Req PRIME_REQUESTS[] = {REQ_STAT_CONFIG, REQ_STAT_STATUS, REQ_MENU_STATUS, REQ_MENU_DIAG,
+                                  REQ_MENU_IDENT, REQ_MENU_CONFIG, REQ_MENU_SETUP, REQ_MENU_NONCT};
+// Every "Bus node: poll interval": the values that change while the system runs.
+constexpr Req FAST_REQUESTS[] = {REQ_STAT_STATUS, REQ_MENU_STATUS};
+// Every Config::slow_every_us: things that change rarely. Identification, set-up and
+// Non-CT AC values only change when someone edits them, so they are read at priming only.
+constexpr Req SLOW_REQUESTS[] = {REQ_STAT_CONFIG, REQ_MENU_DIAG, REQ_MENU_CONFIG};
+
 struct Config {
   int64_t reply_delay_us = 105 * MS;      // after the last byte of the frame we answer
+  int64_t min_gap_us = 100 * MS;          // CT-485 Physical §10.5: quiet bus before each packet
   int64_t rejoin_after_us = 30000 * MS;   // no poll for this long -> give up address
   int64_t set_address_wait_us = 5000 * MS;
   int64_t slot_min_us = 150 * MS, slot_max_us = 1200 * MS;  // spec allows 100-2500 ms
   int64_t first_request_us = 15000 * MS;  // after joining
+  int64_t slow_every_us = 3600000 * MS;   // SLOW_REQUESTS interval (1 h)
   // The furnace coordinator is slow (~0.5 s turnarounds, 3-4 s idle gaps), and a routed
   // request needs our poll, the thermostat's poll and the relay back.
   int64_t request_timeout_us = 20000 * MS;
@@ -173,9 +207,7 @@ class Node {
   std::atomic<bool> requests_enabled{false};   // OFF = join and answer polls only
   std::atomic<bool> controls_enabled{false};   // OFF = no thermostat setting commands
   std::atomic<bool> rejoin_request{false};     // set from the main loop; handled in tick()
-  std::atomic<uint32_t> request_every_s{60};   // thermostat status poll interval
-  std::atomic<bool> user_menu_fetch_pending{false};
-  std::deque<uint32_t> pending_user_menu_targets_;
+  std::atomic<uint32_t> request_every_s{60};   // FAST_REQUESTS interval
   void (*event_fn)(char level, const char *msg) = nullptr;
   uint32_t (*rand_fn)() = nullptr;
 
@@ -196,21 +228,20 @@ class Node {
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
   bool set_humidification_setpoint(uint8_t value) { return queue_setting(CTL_HUMIDIFICATION_SETPOINT, value); }
+  // Called from the main loop: hands the fetch to the bus task through an atomic
+  // mailbox (the bus task owns the request queues). It is queued behind other
+  // requests. False if not joined, invalid, or the previous one is not yet taken.
   bool request_user_menu(uint8_t target_type, uint8_t main_menu, uint8_t sub_menu = 0) {
-    if (!enabled.load() || state != State::ADDRESSED || req_pending_ || !outbox_.empty()) return false;
+    if (!enabled.load() || state != State::ADDRESSED) return false;
     if (target_type != 0x01 && target_type != 0x02 && target_type != 0x03 && target_type != 0x05) return false;
     if (main_menu > 0x0A || sub_menu > 0x0A || (main_menu == 0 && sub_menu != 0)) return false;
-    pending_user_menu_targets_.push_back(uint32_t(target_type) << 16 | uint32_t(main_menu) << 8 | sub_menu);
-    user_menu_fetch_pending.store(true);
-    return true;
+    uint32_t none = 0;
+    return menu_mailbox_.compare_exchange_strong(
+        none, 1u << 24 | uint32_t(target_type) << 16 | uint32_t(main_menu) << 8 | sub_menu);
   }
   bool request_user_menus() {
     if (!enabled.load() || state != State::ADDRESSED) return false;
-    // 01 thermostat, 02 furnace/coordinator, 03 air handler, 05 heat pump.
-    // Absent node types are routed away and simply time out; no write is sent.
-    static const uint8_t types[4] = {0x02, 0x01, 0x03, 0x05};
-    for (uint8_t type : types) pending_user_menu_targets_.push_back(uint32_t(type) << 16);
-    user_menu_fetch_pending.store(true);
+    fetch_all_menus_.store(true);
     return true;
   }
 
@@ -247,7 +278,6 @@ class Node {
         req_pending_ = false;
         req_failures_ = 0;
         ++st.request_replies;
-        if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
       }
     }
     // The thermostat's 0x83 confirms a direct setting command addressed to this node.
@@ -356,7 +386,6 @@ class Node {
           }
           req_pending_ = false; req_failures_ = 0; ++st.request_replies;
           if (req_mt_ == 0x02) st.last_reply_us = end;
-          if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
         }
         break;
       case 0x83:  // coordinator-relayed thermostat setting reply
@@ -414,9 +443,9 @@ class Node {
     }
     // read-only requests, one at a time, never while a reply is waiting
     if (state == State::ADDRESSED) {
+      take_manual_requests();
       if (req_pending_ && req_sent_us_ != INT64_MAX && now - req_sent_us_ > cfg.request_timeout_us) {
         req_pending_ = false;
-        if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
         if (req_overheard_) {
           // The thermostat answered on the bus (the monitor decoded it) but the
           // coordinator did not pass the answer on to us. Good enough.
@@ -433,52 +462,42 @@ class Node {
         }
       }
       const bool req_on = requests_enabled.load();
-      if (req_on && !req_was_on_) {  // switched on: forget an earlier pause and ask soon
-        paused_until_us_ = 0; req_failures_ = 0;
-        int64_t soon = now + 2000 * MS;
-        if (soon < joined_us + cfg.first_request_us) soon = joined_us + cfg.first_request_us;
-        if (next_req_us_ > soon) next_req_us_ = soon;
+      if (req_on && !req_was_on_) {  // switched on: forget an earlier pause and prime again
+        paused_until_us_ = 0; req_failures_ = 0; prime_due_ = true;
       }
+      if (!req_on) sched_.clear();   // switched off: drop scheduled reads (one in flight finishes)
       req_was_on_ = req_on;
-      if (controls_enabled.load() && !req_pending_ && outbox_.empty())
-        queue_pending_setting();
-      if (!req_pending_ && outbox_.empty() && user_menu_fetch_pending.load()) {
-        if (pending_user_menu_targets_.empty()) {
-          user_menu_fetch_pending.store(false);
-        } else if (req_on && now >= next_req_us_) {
-          // Let a due thermostat poll run before continuing a long menu scan.
-        } else if (user_menu_fetch_pending.exchange(false)) {
-          const uint32_t menu_request = pending_user_menu_targets_.front();
-          pending_user_menu_targets_.pop_front();
-          const uint8_t target_type = uint8_t(menu_request >> 16);
-          const uint8_t main_menu = uint8_t(menu_request >> 8);
-          const uint8_t sub_menu = uint8_t(menu_request);
-          const uint8_t payload[6] = {0x01, main_menu, sub_menu, 0x00, 0x00, 0xF0};
-          Out o; build(o, COORD, addr, subnet, 0x02, target_type, 0x00, 0x41, 0x20, payload, sizeof(payload),
-                      "get user-menu level");
-          queue_reply(o);
-          req_pending_ = true; req_overheard_ = false; req_mt_ = 0x41; req_target_ = target_type;
-          req_user_menu_main_ = main_menu;
-          req_user_menu_sub_ = sub_menu;
-          req_user_menu_titles_expanded_ = false;
-          req_sent_us_ = INT64_MAX; ++st.requests_sent;
+      // Scheduled reads start first_request_us after joining and stop during a pause.
+      if (req_on && now >= joined_us + cfg.first_request_us && now >= paused_until_us_) {
+        uint32_t every = request_every_s.load();
+        if (every < 15) every = 15;
+        const int64_t fast_us = int64_t(every) * 1000 * MS;
+        if (prime_due_) {
+          prime_due_ = false;
+          for (const Req &r : PRIME_REQUESTS) schedule_request(r);
+          next_fast_us_ = now + fast_us;
+          next_slow_us_ = now + cfg.slow_every_us;
+          ev('I', "priming: %u reads queued (thermostat config/status, indoor unit menus)", unsigned(sched_.size()));
+        }
+        if (now >= next_fast_us_) {
+          for (const Req &r : FAST_REQUESTS) schedule_request(r);
+          next_fast_us_ = now + fast_us;
+        }
+        if (now >= next_slow_us_) {
+          for (const Req &r : SLOW_REQUESTS) schedule_request(r);
+          next_slow_us_ = now + cfg.slow_every_us;
         }
       }
-      if (req_on && !req_pending_ && outbox_.empty() && now >= next_req_us_) {
-        const bool config_due = now >= next_config_us_;
-        const uint8_t mt = config_due ? 0x01 : 0x02;
-        Out o; build(o, COORD, addr, subnet, 0x02, STAT_TYPE, 0x00, mt, 0x20, nullptr, 0,
-                     config_due ? "ask thermostat configuration" : "ask thermostat status");
-        queue_reply(o);
-        req_pending_ = true; req_overheard_ = false; req_mt_ = mt; req_target_ = STAT_TYPE;
-        req_sent_us_ = INT64_MAX; ++st.requests_sent;  // timer starts when sent
-        if (config_due) {
-          next_config_us_ = now + 600 * 1000 * MS;
-          next_req_us_ = now + 1000 * MS;
-        } else {
-          uint32_t every = request_every_s.load();
-          if (every < 15) every = 15;
-          next_req_us_ = now + int64_t(every) * 1000 * MS;
+      if (controls_enabled.load() && !req_pending_ && outbox_.empty())
+        queue_pending_setting();
+      // One request at a time. Scheduled reads go before a long manual menu scan.
+      if (!req_pending_ && outbox_.empty()) {
+        if (!sched_.empty()) {
+          const Req r = sched_.front(); sched_.pop_front();
+          send_request(r);
+        } else if (!manual_.empty()) {
+          const Req r = manual_.front(); manual_.pop_front();
+          send_request(r);
         }
       }
     }
@@ -487,19 +506,27 @@ class Node {
   // Next time tick()/take_tx() needs to run (for the reader's wait).
   int64_t next_deadline() const {
     int64_t t = INT64_MAX;
-    if (tx_pending_) t = tx_due_;
+    if (tx_pending_) t = tx_due_ > bus_quiet_at() ? tx_due_ : bus_quiet_at();
     if (slot_armed_ && slot_due_ < t) t = slot_due_;
     return t;
   }
 
+  // Earliest time a packet may start: min_gap_us after the last byte on the bus,
+  // whoever sent it (CT-485 Physical §10.5).
+  int64_t bus_quiet_at() const {
+    const int64_t last = last_rx_byte_us_ > last_tx_end_us_ ? last_rx_byte_us_ : last_tx_end_us_;
+    return last + cfg.min_gap_us;
+  }
+
   // If a transmission is due, copy it out and return true. 'bus_busy' = bytes are
-  // arriving right now; we then wait (up to 300 ms) rather than collide.
+  // arriving right now. Busy, or less than min_gap_us since the last byte: wait
+  // (up to 300 ms past the due time) rather than collide or crowd the next packet.
   bool take_tx(int64_t now, bool bus_busy, Out &out) {
     if (!tx_pending_ || now < tx_due_) return false;
-    if (bus_busy) {
+    if (bus_busy || now < bus_quiet_at()) {
       if (now - tx_due_ > 300 * MS) {
         tx_pending_ = false; ++st.busy_skips;
-        ev('W', "bus busy, skipped %s", tx_.why);
+        ev('W', "bus %s, skipped %s", bus_busy ? "busy" : "not quiet for 100 ms", tx_.why);
       }
       return false;
     }
@@ -522,6 +549,7 @@ class Node {
   // Tell the node a frame actually went out at 'start' (start of first byte).
   void tx_started(const Out &o, int64_t start) {
     last_tx_ = o; last_tx_start_us_ = start;
+    last_tx_end_us_ = start + int64_t(o.len) * BYTE_US;
     if (o.d[8] == 0xA0) ++st.acks_sent;
     if (o.d[7] == 0x03 && o.d[8] == 0x20) ++st.controls_sent;
     const int64_t lat = start - tx_ref_us_;
@@ -539,13 +567,15 @@ class Node {
     control_joined_.store(false);
     control_pending_.store(0);
     outbox_.clear(); awaiting_ack_ = false; tries_ = 0; req_pending_ = false; tx_pending_ = false;
-    next_config_us_ = 0;
+    sched_.clear(); manual_.clear();
     slot_armed_ = false;
     new_session();
     (void)now;
   }
 
   size_t outbox_size() const { return outbox_.size(); }
+  size_t scheduled_requests() const { return sched_.size(); }
+  size_t manual_requests() const { return manual_.size(); }
   uint8_t last_request_target() const { return req_target_; }
   uint8_t last_request_mt() const { return req_mt_; }
   bool requests_paused(int64_t now) const { return paused_until_us_ > now; }
@@ -566,15 +596,23 @@ class Node {
   std::deque<Out> outbox_;
   bool awaiting_ack_ = false; uint8_t awaiting_mt_ = 0; int tries_ = 0;
   bool tx_pending_ = false; int64_t tx_due_ = 0, tx_ref_us_ = 0; Out tx_;
-  Out last_tx_; int64_t last_tx_start_us_ = 0;
+  Out last_tx_; int64_t last_tx_start_us_ = 0, last_tx_end_us_ = 0;
   int64_t last_rx_byte_us_ = 0;
+  // Read requests waiting to be sent. Owned by the bus task; the main loop hands
+  // manual fetches over through the two atomics below.
+  std::deque<Req> sched_, manual_;
+  std::atomic<uint32_t> menu_mailbox_{0};   // 1<<24 | target<<16 | main<<8 | sub; 0 = empty
+  std::atomic<bool> fetch_all_menus_{false};
+  bool prime_due_ = false;
+  int64_t next_fast_us_ = 0, next_slow_us_ = 0;
   bool slot_armed_ = false, slot_traffic_ = false; int64_t slot_due_ = 0;
   int64_t wait_since_ = 0;
   uint8_t join_addr_ = 0, join_subnet_ = 0;
   bool req_pending_ = false, req_overheard_ = false; uint8_t req_mt_ = 0, req_target_ = 0;
   uint8_t req_user_menu_main_ = 0, req_user_menu_sub_ = 0;
   bool req_user_menu_titles_expanded_ = false;
-  int64_t req_sent_us_ = 0, next_req_us_ = 0, next_config_us_ = 0, paused_until_us_ = 0;
+  Req cur_req_ = {0, 0, 0, 0};
+  int64_t req_sent_us_ = 0, paused_until_us_ = 0;
   int req_failures_ = 0;
   int join_failures_ = 0; int64_t join_paused_until_us_ = 0;
   bool echo_reported_ = false, unrelayed_reported_ = false, req_was_on_ = false;
@@ -604,24 +642,67 @@ class Node {
     const uint8_t count = user_menu_title_count(p, n);
     for (uint8_t main = 1; main <= count; ++main)
       for (uint8_t sub = 0; sub <= 0x0A; ++sub)
-        pending_user_menu_targets_.push_back(uint32_t(req_target_) << 16 | uint32_t(main) << 8 | sub);
+        manual_.push_back(Req{0x41, req_target_, main, sub});
     req_user_menu_titles_expanded_ = true;
     ev('I', "user-menu title list for node type %02X contains %u Main Menus; probing Sub Menus 0-10",
        req_target_, count);
+  }
+
+  // Bus task: move fetches the main loop asked for into the manual queue.
+  void take_manual_requests() {
+    const uint32_t m = menu_mailbox_.exchange(0);
+    if (m) {
+      const Req r{0x41, uint8_t(m >> 16), uint8_t(m >> 8), uint8_t(m)};
+      bool dup = req_pending_ && cur_req_ == r;
+      for (const Req &q : manual_) dup |= q == r;
+      if (!dup) manual_.push_back(r);
+    }
+    if (fetch_all_menus_.exchange(false)) {
+      // 01 thermostat, 02 furnace/coordinator, 03 air handler, 05 heat pump.
+      // Absent node types are routed away and simply time out; no write is sent.
+      static const uint8_t types[4] = {0x02, 0x01, 0x03, 0x05};
+      for (uint8_t type : types) manual_.push_back(Req{0x41, type, 0, 0});
+    }
+  }
+
+  // Queue a scheduled read unless the same read is already queued or in flight.
+  void schedule_request(const Req &r) {
+    if (req_pending_ && cur_req_ == r) return;
+    for (const Req &q : sched_)
+      if (q == r) return;
+    sched_.push_back(r);
+  }
+
+  void send_request(const Req &r) {
+    Out o;
+    if (r.mt == 0x41) {
+      const uint8_t payload[6] = {0x01, r.main, r.sub, 0x00, 0x00, 0xF0};
+      build(o, COORD, addr, subnet, 0x02, r.target, 0x00, 0x41, 0x20, payload, sizeof(payload),
+            "get user-menu level");
+      req_user_menu_main_ = r.main;
+      req_user_menu_sub_ = r.sub;
+      req_user_menu_titles_expanded_ = false;
+    } else {
+      build(o, COORD, addr, subnet, 0x02, r.target, 0x00, r.mt, 0x20, nullptr, 0,
+            r.mt == 0x01 ? "ask configuration" : r.mt == 0x02 ? "ask status" : "ask sensor data");
+    }
+    queue_reply(o);
+    req_pending_ = true; req_overheard_ = false; req_mt_ = r.mt; req_target_ = r.target; cur_req_ = r;
+    req_sent_us_ = INT64_MAX; ++st.requests_sent;  // timer starts when sent
   }
 
   // A request went unanswered (timeout, NAK or never ACKed). After a few in a
   // row, stop asking for a while instead of repeating it at full rate.
   void request_failed(int64_t now) {
     req_pending_ = false;
-    if (req_mt_ == 0x41) {
-      req_failures_ = 0;
-      if (!pending_user_menu_targets_.empty()) user_menu_fetch_pending.store(true);
-      return;
-    }
+    // A menu the unit may not have: move on. It neither counts towards a pause nor
+    // clears the count of thermostat reads that went unanswered.
+    if (req_mt_ == 0x41) return;
     if (++req_failures_ < cfg.max_request_failures) return;
     req_failures_ = 0; ++st.request_pauses;
-    next_req_us_ = paused_until_us_ = now + cfg.backoff_us;
+    paused_until_us_ = now + cfg.backoff_us;
+    sched_.clear();
+    prime_due_ = true;   // read everything again once the pause is over
     ev('W', "%d requests in a row unanswered: pausing requests for %d min", cfg.max_request_failures,
        int(cfg.backoff_us / (60000 * MS)));
   }
@@ -796,7 +877,7 @@ class Node {
     control_pending_.store(0);
     joined_us = now; st.last_poll_us = now; ++st.joins;
     req_failures_ = 0; paused_until_us_ = 0; join_failures_ = 0; join_paused_until_us_ = 0;
-    next_req_us_ = now + cfg.first_request_us; next_config_us_ = 0;
+    sched_.clear(); prime_due_ = true;   // first scheduled reads: first_request_us from now
     ev('I', "JOINED as address %02X subnet %02X, session %s", addr, subnet, hex(session, 8).c_str());
   }
 };

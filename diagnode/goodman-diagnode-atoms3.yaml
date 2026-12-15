@@ -13,8 +13,8 @@
 #     behaves exactly like the sniffer.
 #   * ON -> answers the furnace's discovery, takes the address it is given
 #     (never the thermostat's), ACKs the polls it then receives.
-#   * "Bus node: poll thermostat status" ON -> additionally sends status/config
-#     read requests per interval.
+#   * "Bus node: poll thermostat status" ON -> additionally reads everything once
+#     after joining, then thermostat status + indoor Status Menu per interval.
 #   * "Thermostat: allow setting writes" ON -> allows only the documented
 #     thermostat settings, including an experimental humidification target. Keep this OFF unless
 #     you are deliberately testing a setting change. Equipment-demand commands
@@ -195,17 +195,8 @@ interval:
               last_synced_setpoint_status_us = status_us;
             }
           }
-  # Indoor unit CONFIG menu poller (main 1, sub 0): read once after joining and then
-  # hourly, only while "Bus node: poll thermostat status" is ON. A rejected request
-  # (node busy) is retried on the next tick.
-  - interval: 60s
-    then:
-      - lambda: |-
-          static int64_t last_config_menu_us = 0;
-          if (!id(node_poll).state || !ctd::joined()) return;
-          const int64_t now = esp_timer_get_time();
-          if (last_config_menu_us && now - last_config_menu_us < int64_t(3600) * 1000000) return;
-          if (ctd::request_user_menu(0x02, 0x01, 0x00)) last_config_menu_us = now;
+  # No poller here: what is read, and how often, is set by PRIME_REQUESTS,
+  # FAST_REQUESTS and SLOW_REQUESTS in components/comfortnet_diag/comfortnet_diag.h.
 
 switch:
   # OFF = silent, exactly like the sniffer. ON = join the bus as a Diagnostic
@@ -217,10 +208,15 @@ switch:
     icon: mdi:lan-connect
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
-  # ON = read the thermostat's configuration and ask for status every
-  # "poll interval" seconds (needs the join switch ON). Configuration is
-  # refreshed every 10 minutes. After 3 unanswered requests in a row the node
-  # stops asking for 10 minutes; OFF then ON clears that pause.
+  # ON = scheduled reads (needs the join switch ON), one at a time:
+  #   * priming, 15 s after joining or when switched ON: every entity this node
+  #     feeds is read once (thermostat config + status, indoor unit menus 1-6);
+  #   * every "poll interval": thermostat status (room temp/RH, setpoints, mode,
+  #     fan, clock) and the indoor unit Status Menu (mode, CFM);
+  #   * hourly: thermostat config (display scale), indoor CONFIG and DIAG menus.
+  # After 3 unanswered thermostat reads in a row the node stops asking for
+  # 10 minutes, then primes again; OFF then ON clears that pause at once.
+  # The "Fetch ..." buttons work with this switch OFF too.
   - platform: template
     id: node_poll
     name: "Bus node: poll thermostat status"
@@ -598,42 +594,42 @@ button:
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x01, 0x00))
-            ESP_LOGW("diag", "indoor unit config fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "indoor unit config fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch indoor diagnostic faults"
     icon: mdi:history
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x02, 0x00))
-            ESP_LOGW("diag", "indoor diagnostics fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "indoor diagnostics fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch indoor unit identification"
     icon: mdi:identifier
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x03, 0x00))
-            ESP_LOGW("diag", "indoor unit identification fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "indoor unit identification fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch indoor unit set-up"
     icon: mdi:tune-variant
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x04, 0x00))
-            ESP_LOGW("diag", "indoor unit set-up fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "indoor unit set-up fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch indoor unit Status Menu"
     icon: mdi:chart-box-outline
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x05, 0x00))
-            ESP_LOGW("diag", "indoor unit Status Menu fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "indoor unit Status Menu fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch Non-CT air conditioner menu"
     icon: mdi:air-conditioner
     on_press:
       - lambda: |-
           if (!ctd::request_user_menu(0x02, 0x06, 0x00))
-            ESP_LOGW("diag", "Non-CT air conditioner fetch rejected: join the bus node and let any current request finish");
+            ESP_LOGW("diag", "Non-CT air conditioner fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Bus node: rejoin network"
     icon: mdi:lan-pending
@@ -1092,6 +1088,7 @@ sensor:
   # Bus health.
   - platform: template
     name: "Bus silence"
+    entity_category: diagnostic  
     unit_of_measurement: s
     accuracy_decimals: 1
     # 5 s is where the monitor logs "BUS WAS SILENT".
@@ -1106,6 +1103,7 @@ sensor:
     lambda: return cn::bus_silence_s();
   - platform: template
     name: "Bus frames"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -1113,6 +1111,7 @@ sensor:
     lambda: return float(cn::decoder().good);
   - platform: template
     name: "Bus bad frames"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -1120,6 +1119,7 @@ sensor:
     lambda: return float(cn::decoder().bad);
   - platform: template
     name: "Frames lost (queue)"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -1127,10 +1127,12 @@ sensor:
     lambda: return float(cn::queue_overflow());
   - platform: uptime
     name: "Sniffer uptime"
+    entity_category: diagnostic  
     update_interval: 900s
     filters: *only_changed_numeric
   - platform: wifi_signal
     name: "Sniffer Wi-Fi signal"
+    entity_category: diagnostic  
     filters:
       - delta: 3            # dBm; ignore normal 1-2 dBm jitter
     update_interval: 60s
@@ -1138,6 +1140,7 @@ sensor:
 binary_sensor:
   - platform: template
     name: "Bus node joined"
+    entity_category: diagnostic  
     device_class: connectivity
     lambda: return ctd::joined();
   - platform: template
@@ -1156,6 +1159,7 @@ binary_sensor:
       return m.indoor_fault_crit || m.indoor_fault_minor || m.hp_fault_crit || m.hp_fault_minor;
   - platform: template
     name: "Thermostat answering polls"
+    entity_category: diagnostic  
     lambda: |-
       // Poll bursts for addr 01 are up to ~9 s apart; 12 s avoids ON/OFF flapping.
       return cn::node_value(0x01, 6) > 0 && cn::node_value(0x01, 5) < 12.0f;
@@ -1196,6 +1200,7 @@ text_sensor:
       return it->second;
   - platform: template
     name: "Indoor unit diagnostic faults"
+    entity_category: diagnostic  
     icon: mdi:history
     filters: *only_changed_text
     update_interval: 5s
@@ -1253,17 +1258,20 @@ text_sensor:
   # "off (listening only)" / "answering discovery" / "joined as 03" ...
   - platform: template
     name: "Bus node status"
+    entity_category: diagnostic  
     icon: mdi:lan
     filters: *only_changed_text
     update_interval: 5s
     lambda: return ctd::status();
   - platform: template
     name: "Last thermostat command"
+    entity_category: diagnostic  
     filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().last_command;
   - platform: template
     name: "Thermostat call"
+    entity_category: diagnostic  
     filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().stat_mode;
@@ -1347,6 +1355,7 @@ text_sensor:
   # Appears when something reads the stored fault history (0x86).
   - platform: template
     name: "Fault history"
+    entity_category: diagnostic  
     filters: *only_changed_text
     update_interval: 60s
     lambda: |-
