@@ -1003,17 +1003,17 @@ sensor:
                                          int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
-  - platform: template
-    name: "Thermostat display temperature (raw)"
-    accuracy_decimals: 0
-    filters: *only_changed_numeric
-    update_interval: 30s
-    lambda: |-
-      float v = cn::monitor().stat_value(cn::monitor().stat_display_temp_raw, esp_timer_get_time(),
-                                         ctd::node().requests_enabled.load(),
-                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
-      if (std::isnan(v)) return {};
-      return v;
+  # - platform: template
+  #   name: "Thermostat display temperature (raw)"
+  #   accuracy_decimals: 0
+  #   filters: *only_changed_numeric
+  #   update_interval: 30s
+  #   lambda: |-
+  #     float v = cn::monitor().stat_value(cn::monitor().stat_display_temp_raw, esp_timer_get_time(),
+  #                                        ctd::node().requests_enabled.load(),
+  #                                        int64_t(ctd::node().request_every_s.load()) * 1000000);
+  #     if (std::isnan(v)) return {};
+  #     return v;
   - platform: template
     name: "Room humidity (via stat)"
     unit_of_measurement: "%"
