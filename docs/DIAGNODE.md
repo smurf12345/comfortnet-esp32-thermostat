@@ -119,8 +119,9 @@ operator's Fahrenheit assumption is used only after enabling the write gate. Com
 at a time in response to a poll, and are not replayed after a rejoin or reboot. The response counter
 records thermostat `83` replies; a link ACK alone does not mean the requested setting took effect.
 
-The humidification target is an experimental control based on status MDI byte 5 (`0` means not
-enabled) and the one-byte `0x5E` target assumption. Set it to `0` to disable, or `1..100` for a
+The humidification target is an experimental control based on status MDI byte 4, the
+humidification setpoint in CmdRef Table 160 (`0` means not enabled; byte 5 is the separate,
+read-only de-humidification setpoint) and the one-byte `0x5E` target assumption. Set it to `0` to disable, or `1..100` for a
 target percentage. It uses the same default-off write gate. The separate `0x5A` humidification
 configuration command is not sent because its bit layout/semantics have not yet been confirmed for
 this thermostat. Verify the next status report after each test; a link ACK alone is not confirmation.

@@ -1054,6 +1054,40 @@ sensor:
                                          int64_t(ctd::node().request_every_s.load()) * 1000000);
       if (std::isnan(v)) return {};
       return v;
+  # Status MDI byte 5 (CmdRef Table 160); 0 = not enabled. Read-only.
+  - platform: template
+    name: "Dehumidification setpoint (via stat)"
+    icon: mdi:water-minus
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    filters: *only_changed_numeric
+    update_interval: 30s
+    lambda: |-
+      float v = cn::monitor().stat_value(cn::monitor().stat_dehumidification_sp, esp_timer_get_time(),
+                                         ctd::node().requests_enabled.load(),
+                                         int64_t(ctd::node().request_every_s.load()) * 1000000);
+      if (std::isnan(v)) return {};
+      return v;
+  # Thermostat clock (status MDI bytes 12-14) minus Home Assistant time at the
+  # moment that status reply arrived, in minutes. Positive = thermostat ahead.
+  - platform: template
+    name: "Thermostat clock offset"
+    icon: mdi:clock-alert-outline
+    unit_of_measurement: min
+    accuracy_decimals: 1
+    filters: *only_changed_numeric
+    update_interval: 30s
+    lambda: |-
+      auto &m = cn::monitor();
+      const int64_t now = esp_timer_get_time();
+      if (std::isnan(m.stat_value(0, now, ctd::node().requests_enabled.load(),
+                                  int64_t(ctd::node().request_every_s.load()) * 1000000)))
+        return {};
+      auto t = id(ha_time).now();
+      if (!t.is_valid()) return {};
+      float v = m.stat_clock_offset_min(t.hour * 3600 + t.minute * 60 + t.second, now);
+      if (std::isnan(v)) return {};
+      return v;
 
   # Bus health.
   - platform: template
@@ -1233,6 +1267,35 @@ text_sensor:
     filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().stat_mode;
+  # Thermostat's own clock and date from its status reply (MDI bytes 11-14 and
+  # 25-27), e.g. "Mon 20:12:00" / "2026-12-14". The date reads
+  # "not set (raw ...)" when the thermostat leaves those bytes empty.
+  - platform: template
+    name: "Thermostat clock (via stat)"
+    icon: mdi:clock-outline
+    filters: *only_changed_text
+    update_interval: 30s
+    lambda: |-
+      auto &m = cn::monitor();
+      if (std::isnan(m.stat_value(0, esp_timer_get_time(), ctd::node().requests_enabled.load(),
+                                  int64_t(ctd::node().request_every_s.load()) * 1000000)))
+        return {};
+      const std::string s = m.stat_clock_time();
+      if (s.empty()) return {};
+      return s;
+  - platform: template
+    name: "Thermostat date (via stat)"
+    icon: mdi:calendar
+    filters: *only_changed_text
+    update_interval: 60s
+    lambda: |-
+      auto &m = cn::monitor();
+      if (std::isnan(m.stat_value(0, esp_timer_get_time(), ctd::node().requests_enabled.load(),
+                                  int64_t(ctd::node().request_every_s.load()) * 1000000)))
+        return {};
+      const std::string s = m.stat_clock_date_str();
+      if (s.empty()) return {};
+      return s;
   # - platform: template
   #   name: "Thermostat display scale"
   #   filters: *only_changed_text

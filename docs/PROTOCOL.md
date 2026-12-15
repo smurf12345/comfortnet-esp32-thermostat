@@ -78,11 +78,16 @@ network-layer frames carry node type `A5`, "network coordinator"):
 `components/comfortnet_diag` uses this to join as node type `1E` (Diagnostic Device; `1D` is Gateway)
 asks the thermostat for status: `FF:<addr>:02:02:01:00:1E:02:20:00:cs:cs`, and reads its configuration
 with message type `01` on the same route. The thermostat's status reply (`82`, node type `01`) carries
-humidification target at MDI offset 5 (`0` means "Not Enabled"), working setpoint at MDI offset 6,
-display temperature at offsets 7–8, heat/cool setpoints at offsets 9/10, clock hour/minute at offsets
-12/13, and room humidity at offset 28, after the 2-byte reply header. Thus, for the captured
-`00 1F ...` payload, raw bytes `p[9..10]` are the display-temperature candidate; `p[14..15]` are
-clock hour/minute, not temperature.
+fields per CmdRef Table 160, after the 2-byte reply header: humidification setpoint at MDI offset 4
+and de-humidification setpoint at offset 5 (`0` means "Not Enabled" for both), working setpoint at
+offset 6, display temperature at offsets 7–8, heat/cool setpoints at offsets 9/10, clock day of week
+(`0` = Monday) / hour / minute / second at offsets 11–14, year/month/date at offsets 25–27, and room
+humidity at offset 28 (`0xFF` = unknown for the clock fields). Thus, for the captured `00 1F ...`
+payload, raw bytes `p[9..10]` are the display temperature; `p[14..15]` are clock hour/minute, not
+temperature. On the CTK02 the hour and day of week are correct, the minute was seen up to 4 minutes
+off the real time (it may be refreshed only every few minutes), the second is always `00`, and
+year/month/date are sent as `00` rather than `FF`. The diagnostic node exposes the clock, the date
+bytes and the offset from Home Assistant time so this can be checked over time.
 
 The thermostat configuration reply (`81`) reports the display unit in bit 5 of MDI byte 10
 (`1` = Fahrenheit, `0` = Celsius), matching `ThermostatMDI.scale` in
@@ -128,7 +133,7 @@ Example request with the diagnostic node at address `03`:
 The upstream repository defines humidification setpoint command `5E`, but its
 `HumidificationSetPointModify` class has no value encoder. The diagnostic node's experimental
 control assumes the fourth payload byte is an integer target percentage and that `0` disables
-humidification, based on the observed status MDI byte 5. This encoding still needs confirmation on
+humidification, matching status MDI byte 4 (humidification setpoint, CmdRef Table 160). This encoding still needs confirmation on
 the equipment. It is included in the existing default-off write gate and is bounded to `0..100`.
 The separate `5A` configuration command remains blocked because the HUM bit positions are unconfirmed.
 

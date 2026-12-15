@@ -178,6 +178,12 @@ class Monitor {
  public:
   std::map<uint8_t, Node> nodes;
   std::map<uint8_t, uint8_t> node_types;
+  // Header byte 6 (source node type) last seen from each subordinate address;
+  // names a node before the coordinator's node list has been heard.
+  std::map<uint8_t, uint8_t> header_types_;
+  // "[01 Thermostat -> FF Gas Furnace (coordinator)] ", sender and destination
+  // of the frame being processed, prepended to every log line about it.
+  std::string from_;
   uint32_t frames = 0, data_frames = 0, not_acked = 0, marks = 0;
   uint32_t max_gap_ms = 0, window_max_gap_ms = 0;
   int64_t last_frame_us = 0;
@@ -236,7 +242,53 @@ class Monitor {
   // diagnostic node. stat_display_temp_raw keeps the two display-temperature
   // bytes in wire order (d[7]<<8 | d[8]); stat_room_f is the decoded value.
   float stat_room_f = NAN, stat_display_temp_raw = NAN, stat_rh = NAN;
-  float stat_heat_sp = NAN, stat_cool_sp = NAN, stat_humidification_sp = NAN;
+  float stat_heat_sp = NAN, stat_cool_sp = NAN;
+  // CmdRef Table 160: MDI byte 4 = humidification, byte 5 = de-humidification
+  // setpoint (0 = not enabled, 1-100 = %RH).
+  float stat_humidification_sp = NAN, stat_dehumidification_sp = NAN;
+  // Thermostat clock from the status MDI, raw as sent (0xFF = unknown/unavailable):
+  // byte 11 day of week (0 = Monday), 12 hour, 13 minute, 14 second,
+  // 25 year offset from 2000, 26 month (0 = January), 27 date (1-31).
+  uint8_t stat_clock_dow = 0xFF, stat_clock_hour = 0xFF, stat_clock_min = 0xFF, stat_clock_sec = 0xFF;
+  uint8_t stat_clock_year = 0xFF, stat_clock_month = 0xFF, stat_clock_date = 0xFF;
+  // "Mon 20:12:00", or "" until a status reply with a valid hour/minute arrives.
+  std::string stat_clock_time() const {
+    if (stat_clock_hour > 23 || stat_clock_min > 59) return "";
+    static const char *const days[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    char s[24];
+    if (stat_clock_sec <= 59)
+      snprintf(s, sizeof(s), "%s %02u:%02u:%02u", stat_clock_dow <= 6 ? days[stat_clock_dow] : "???",
+               stat_clock_hour, stat_clock_min, stat_clock_sec);
+    else
+      snprintf(s, sizeof(s), "%s %02u:%02u", stat_clock_dow <= 6 ? days[stat_clock_dow] : "???",
+               stat_clock_hour, stat_clock_min);
+    return s;
+  }
+  // "2026-12-14", or the raw bytes when they are not a valid date (the CTK02
+  // seen so far sends 00/00/00 instead of 0xFF), "" before any status reply.
+  std::string stat_clock_date_str() const {
+    if (!stat_status_us) return "";
+    char s[48];
+    if (stat_clock_year != 0xFF && stat_clock_month <= 11 && stat_clock_date >= 1 && stat_clock_date <= 31)
+      snprintf(s, sizeof(s), "%04u-%02u-%02u", 2000u + stat_clock_year, stat_clock_month + 1u, stat_clock_date);
+    else
+      snprintf(s, sizeof(s), "not set (raw y/m/d %02X/%02X/%02X)", stat_clock_year, stat_clock_month,
+               stat_clock_date);
+    return s;
+  }
+  // Thermostat time minus the real time-of-day when that status reply arrived,
+  // in minutes (wrapped to +/-12 h). wall_seconds_of_day_now is "now" from a
+  // real clock; now_us is esp_timer time. NAN if either side is unknown.
+  float stat_clock_offset_min(int wall_seconds_of_day_now, int64_t now_us) const {
+    if (wall_seconds_of_day_now < 0 || !stat_status_us || now_us < stat_status_us ||
+        stat_clock_hour > 23 || stat_clock_min > 59) return NAN;
+    const double at_reply = wall_seconds_of_day_now - double(now_us - stat_status_us) / 1e6;
+    const double stat = stat_clock_hour * 3600.0 + stat_clock_min * 60.0 + (stat_clock_sec <= 59 ? stat_clock_sec : 0);
+    double diff = std::fmod(stat - at_reply, 86400.0);
+    if (diff > 43200.0) diff -= 86400.0;
+    if (diff < -43200.0) diff += 86400.0;
+    return float(diff / 60.0);
+  }
   std::string stat_temp_scale = "unknown";
   std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
@@ -267,19 +319,69 @@ class Monitor {
     }
   }
 
-  const char *node_name(uint8_t addr) const {
-    if (addr == 0xFF) return "coordinator";
+  // Node type names from CmdRef Annex B, Table 180. nullptr for reserved codes.
+  static const char *node_type_name(uint8_t type) {
+    static const char *const names[] = {
+        nullptr, "Thermostat", "Gas Furnace", "Air Handler", "Air Conditioner", "Heat Pump",
+        "Electric Furnace", "Package System - Gas", "Package System - Electric", "Crossover",
+        "Secondary Compressor", "Air Exchanger", "Unitary Control", "Dehumidifier",
+        "Electronic Air Cleaner", "ERV", "Humidifier (Evaporative)", "Humidifier (Steam)", "HRV",
+        "IAQ Analyzer", "Media Air Cleaner", "Zone Control", "Zone User Interface", "Boiler",
+        "Water Heater - Gas", "Water Heater - Electric", "Water Heater - Commercial", "Pool Heater",
+        "Ceiling Fan", "Gateway", "Diagnostic Device", "Lighting Control", "Security System",
+        "UV Light", "Weather Data Device", "Whole House Fan", "Solar Inverter", "Zone Damper",
+        "Zone Temperature Control", "Temperature Sensor", "Occupancy Sensor"};
+    if (type < sizeof(names) / sizeof(names[0])) return names[type];
+    if (type == 0xA5) return "Network Coordinator";
+    return nullptr;
+  }
+
+  // Node type at an address: our own bus node's address (when joined) is the
+  // Diagnostic Device it joined as; otherwise the coordinator's node list (its
+  // index 0 is the coordinator's own internal subordinate), else the source
+  // node type the node itself put in header byte 6. 0 when none is known.
+  uint8_t node_type_at(uint8_t addr) const {
+    if (self_addr && addr == self_addr) return 0x1E;  // our own bus node: Diagnostic Device
     auto it = node_types.find(addr);
-    if (it == node_types.end() || it->second == 0) return "addr";
-    switch (it->second) {
-      case 0x01: return "thermostat";
-      case 0x02: return "gas-furnace";
-      case 0x03: return "air-handler";
-      case 0x05: return "heat-pump";
-      case 0x1D: return "gateway";
-      case 0x1E: return "diagnostic-device";
-      default: return "node";
+    if (it != node_types.end() && it->second) return it->second;
+    auto h = header_types_.find(addr);
+    return h != header_types_.end() ? h->second : 0;
+  }
+
+  // Spec name of the node at an address, e.g. "Thermostat"; the coordinator
+  // address is always "Network Coordinator" (see who() for its device type).
+  const char *node_name(uint8_t addr) const {
+    if (addr == 0xFF) return "Network Coordinator";
+    if (addr == 0x00) return "broadcast";
+    const uint8_t t = node_type_at(addr);
+    if (!t) return "unknown";
+    const char *n = node_type_name(t);
+    return n ? n : "reserved type";
+  }
+
+  // Log label for an address: "01 Thermostat", "FF Gas Furnace (coordinator)",
+  // "0A not in node list", "03 type 2B (reserved)".
+  std::string who(uint8_t addr) const {
+    char s[64];
+    if (addr == 0xFF) {
+      const uint8_t t = node_type_at(0xFF);
+      const char *n = t && t != 0xA5 ? node_type_name(t) : nullptr;
+      if (n) snprintf(s, sizeof(s), "FF %s (coordinator)", n);
+      else snprintf(s, sizeof(s), "FF Network Coordinator");
+      return s;
     }
+    if (addr == 0x00) return "00 broadcast";
+    const uint8_t t = node_type_at(addr);
+    const char *n = t ? node_type_name(t) : nullptr;
+    if (n) snprintf(s, sizeof(s), "%02X %s%s", addr, n, self_addr && addr == self_addr ? " (this node)" : "");
+    else if (t) snprintf(s, sizeof(s), "%02X type %02X (reserved)", addr, t);
+    else snprintf(s, sizeof(s), "%02X not in node list", addr);
+    return s;
+  }
+
+  // "[01 Thermostat -> FF Gas Furnace (coordinator)] ": log prefix for a frame.
+  std::string route(uint8_t src, uint8_t dst) const {
+    return "[" + who(src) + " -> " + who(dst) + "] ";
   }
 
   float stat_value(float value, int64_t now, bool polling_enabled, int64_t poll_interval_us) const {
@@ -334,8 +436,14 @@ class Monitor {
     }
     nodes[src].last_heard_us = f.last_us;
     last_frame_us = f.last_us;
+    // The sender on the wire. Frames the coordinator relays carry its source
+    // address and (on this furnace) its own node type, so the original sender
+    // of a relayed reply cannot be told from the header and is not guessed.
+    if (src != 0xFF && src != 0x00 && f.d[6]) header_types_[src] = f.d[6];
+    from_ = route(src, dst);
 
-    // ---- raw frame line (compatible with tools/trace_summary.py & replay_audit.py)
+    // ---- raw frame line (compatible with tools/trace_summary.py & replay_audit.py:
+    // the sender goes in front, "<<< hex" stays last on the line)
     const bool is_poll = cls == 0xA0 && mt == 0x00 && src == 0xFF && dst != 0x00;
     // log_all OFF: data frames only, and only when the payload differs from the
     // last one with the same source, destination, node type and message type.
@@ -344,7 +452,7 @@ class Monitor {
       char hx[MAX_FRAME * 3 + 4];
       to_hex(f.d, f.len, hx, sizeof(hx));
       const uint32_t ms = uint32_t(f.last_us / 1000);
-      ESP_LOGD(TAGF, "t=%lu.%03lums gap=%lu.%01lums <<< %s", (unsigned long)ms,
+      ESP_LOGD(TAGF, "%st=%lu.%03lums gap=%lu.%01lums <<< %s", from_.c_str(), (unsigned long)ms,
                (unsigned long)(f.last_us % 1000), (unsigned long)(gap / 1000),
                (unsigned long)(gap % 1000 / 100), hx);
     }
@@ -366,15 +474,15 @@ class Monitor {
         nodes[src].acks_sent++;
       } else {
         ++not_acked;
-        ESP_LOGI(TAG, "[%s] data %02X->%02X mt=%02X was not immediately ACKed (next frame %02X->%02X)",
-                 wall.c_str(), ack_from_, ack_to_, ack_mt_, src, dst);
+        ESP_LOGI(TAG, "[%s] %sdata mt=%02X was not immediately ACKed (next frame %02X->%02X)",
+                 wall.c_str(), route(ack_from_, ack_to_).c_str(), ack_mt_, src, dst);
       }
       ack_pending_ = false;
     }
     if (is_poll) {
       Node &n = nodes[dst];
       if (n.polls == 0 && dst != 0x01)
-        ESP_LOGI(TAG, "[%s] coordinator polling address %02X (%s)", wall.c_str(), dst, node_name(dst));
+        ESP_LOGI(TAG, "[%s] %scoordinator started polling this address", wall.c_str(), from_.c_str());
       if (n.last_poll_us) {
         n.last_poll_gap_ms = uint32_t((f.last_us - n.last_poll_us) / 1000);
         if (n.last_poll_gap_ms > n.max_poll_gap_ms) n.max_poll_gap_ms = n.last_poll_gap_ms;
@@ -382,8 +490,9 @@ class Monitor {
         // Only warn about nodes that have answered before; unused addresses may
         // be probed repeatedly without indicating a previously-working node failed.
         if (n.replies > 0 && n.consec_unanswered > 0)
-          ESP_LOGW(TAG, "[%s] coordinator re-polled %02X (%s) after %lu ms (unanswered run=%lu)", wall.c_str(),
-                   dst, node_name(dst), (unsigned long)n.last_poll_gap_ms, (unsigned long)n.consec_unanswered);
+          ESP_LOGW(TAG, "[%s] %sre-polled after %lu ms (unanswered run=%lu)", wall.c_str(),
+                   from_.c_str(), (unsigned long)n.last_poll_gap_ms,
+                   (unsigned long)n.consec_unanswered);
       }
       n.polls++; n.last_poll_us = f.last_us;
       poll_pending_ = true; poll_addr_ = dst; poll_end_us_ = f.last_us;
@@ -399,7 +508,7 @@ class Monitor {
       Node &n = nodes[src];
       if (n.session != id) {
         char hx[64]; to_hex(id.data(), id.size(), hx, sizeof(hx));
-        ESP_LOGI(TAG, "[%s] %s %02X session id %s %s", wall.c_str(), node_name(src), src,
+        ESP_LOGI(TAG, "[%s] %ssession id %s %s", wall.c_str(), from_.c_str(),
                  n.session.empty() ? "is" : "CHANGED to", hx);
         n.session = id;
       }
@@ -418,11 +527,11 @@ class Monitor {
     // ---- data-class events
     if (mt == 0x79) return;  // discovery broadcast every ~6 s: counted only
     if (!mt_name(mt) && seen_unknown_.insert_new(mt))
-      ESP_LOGW(TAG, "[%s] NEW message type %02X from %02X to %02X len %u", wall.c_str(), mt, src, dst, plen);
+      ESP_LOGW(TAG, "[%s] %sNEW message type %02X len %u", wall.c_str(), from_.c_str(), mt, plen);
     if (mt == 0xF9 || mt == 0x7A || mt == 0xFA || mt == 0x7B || mt == 0xFB) {
       char hx[64]; to_hex(p, plen < 19 ? plen : 19, hx, sizeof(hx));
-      ESP_LOGI(TAG, "[%s] REGISTRATION %s%s %02X->%02X: %s", wall.c_str(), mt & 0x80 ? "reply " : "",
-               mt_name(mt), src, dst, hx);
+      ESP_LOGI(TAG, "[%s] %sREGISTRATION %s%s: %s", wall.c_str(), from_.c_str(), mt & 0x80 ? "reply " : "",
+               mt_name(mt), hx);
     }
     if ((mt == 0x03 || mt == 0x83) && plen >= 4) describe_control(src, dst, mt, p, plen);
     // A reply addressed to our own bus node answers the node type that node asked
@@ -495,7 +604,7 @@ class Monitor {
       if (!n.polls || (!n.replies && !n.window_reply.n)) continue;
       const Latency &w = n.window_reply;
       ESP_LOGI(TAG,
-               "  %02X %-12s polls=%lu replies=%lu unanswered=%lu (max run %lu) poll_gap max=%lums window=%lums | "
+               "  %02X %-20s polls=%lu replies=%lu unanswered=%lu (max run %lu) poll_gap max=%lums window=%lums | "
                "reply turnaround window: n=%lu min=%lu.%01lu avg=%lu.%01lu max=%lu.%01lu ms | hist <5:%lu <10:%lu "
                "<20:%lu <50:%lu <100:%lu <200:%lu <300:%lu >=300:%lu",
                kv.first, node_name(kv.first), (unsigned long)n.polls, (unsigned long)n.replies,
@@ -555,12 +664,15 @@ class Monitor {
     char reason[48];
     if (next_src < 0) snprintf(reason, sizeof(reason), "no frame at all within 1 s");
     else snprintf(reason, sizeof(reason), "next frame came from %02X", unsigned(next_src));
+    // Polls only come from the coordinator; the frame that revealed the missing
+    // reply is somebody else's, so the poll's sender is named explicitly here.
     if (n.replies == 0) {  // address that has never answered (coordinator probing empty slots)
-      ESP_LOGD(TAG, "[%s] probe of empty address %02X unanswered (%s)", wall.c_str(), poll_addr_, reason);
+      ESP_LOGD(TAG, "[%s] %sprobe of empty address unanswered (%s)", wall.c_str(),
+               route(0xFF, poll_addr_).c_str(), reason);
       return;
     }
-    ESP_LOGW(TAG, "[%s] POLL UNANSWERED: %02X (%s) run=%lu total=%lu (%s)", wall.c_str(), poll_addr_,
-             node_name(poll_addr_), (unsigned long)n.consec_unanswered, (unsigned long)n.unanswered, reason);
+    ESP_LOGW(TAG, "[%s] %sPOLL UNANSWERED run=%lu total=%lu (%s)", wall.c_str(),
+             route(0xFF, poll_addr_).c_str(), (unsigned long)n.consec_unanswered, (unsigned long)n.unanswered, reason);
   }
 
   static const char *fan_mode_name(uint8_t m) {
@@ -613,9 +725,8 @@ class Monitor {
         }
       }
       if (repeat_line_(control_key_(src, dst, mt, p[0]), what, detail)) return;
-      ESP_LOGI(TAG, "[%s] %s%s %s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(),
-               (mt & 0x80) ? "reply: " : "", what, detail,
-               src, node_name(src), dst, node_name(dst), hx);
+      ESP_LOGI(TAG, "[%s] %s%s%s %s  [%s]", wall.c_str(), from_.c_str(),
+               (mt & 0x80) ? "reply: " : "", what, detail, hx);
       return;
     }
     if (plen < 4) return;
@@ -637,8 +748,8 @@ class Monitor {
     // The refresh timer is left out of the comparison: the thermostat re-sends
     // an unchanged demand with a new refresh value as a keep-alive.
     if (!repeat_line_(control_key_(src, dst, mt, p[0]), what, detail))
-      ESP_LOGI(TAG, "[%s] %s%s %s refresh=%s  %02X(%s)->%02X(%s)  [%s]", wall.c_str(), reply ? "reply: " : "", what,
-               detail, rf, src, node_name(src), dst, node_name(dst), hx);
+      ESP_LOGI(TAG, "[%s] %s%s%s %s refresh=%s  [%s]", wall.c_str(), from_.c_str(), reply ? "reply: " : "", what,
+               detail, rf, hx);
     if (!reply && src == 0x01) {
       last_command = wall + " " + what + " " + detail;
       if (p[0] == 0x62) stat_dehum_pct = demand;
@@ -657,7 +768,7 @@ class Monitor {
     float t = float((v >> 4) & 0x3FF) + (v & 0x0F) / 16.0f;
     if (v & 0x4000) t = -t;
     if (std::isnan(outdoor_f) || std::fabs(t - outdoor_f) >= 0.5f)
-      ESP_LOGI(TAG, "[%s] OUTDOOR %.1f F", wall.c_str(), t);
+      ESP_LOGI(TAG, "[%s] %sOUTDOOR %.1f F", wall.c_str(), from_.c_str(), t);
     outdoor_f = t;
   }
 
@@ -666,10 +777,10 @@ class Monitor {
     state = now_on;
     if (now_on) {
       flag_since_[name] = last_frame_us;
-      ESP_LOGW(TAG, "[%s] ***** %s STARTED (%.1f%%) *****", wall.c_str(), name, value);
+      ESP_LOGW(TAG, "[%s] %s***** %s STARTED (%.1f%%) *****", wall.c_str(), from_.c_str(), name, value);
     } else {
       const int64_t d = last_frame_us - flag_since_[name];
-      ESP_LOGW(TAG, "[%s] ***** %s ENDED after %lu s *****", wall.c_str(), name, (unsigned long)(d / 1000000));
+      ESP_LOGW(TAG, "[%s] %s***** %s ENDED after %lu s *****", wall.c_str(), from_.c_str(), name, (unsigned long)(d / 1000000));
     }
   }
 
@@ -833,7 +944,7 @@ class Monitor {
         indoor_config_input_kbtu = kbtu;
       } else {
         indoor_config_input_kbtu = NAN;
-        ESP_LOGW(TAG, "[%s] indoor CONFIG menu INPUT RATE is missing or not numeric", wall.c_str());
+        ESP_LOGW(TAG, "[%s] %sindoor CONFIG menu INPUT RATE is missing or not numeric", wall.c_str(), from_.c_str());
       }
     }
     if (nt == 0x02 && p[1] == 0x04 && p[2] == 0x00) {
@@ -847,7 +958,7 @@ class Monitor {
       const std::string cfm = user_menu_field(text, "CFM");
       if (!user_menu_number(cfm, indoor_status_menu_cfm)) {
         indoor_status_menu_cfm = NAN;
-        ESP_LOGW(TAG, "[%s] indoor Status menu CFM is missing or not numeric", wall.c_str());
+        ESP_LOGW(TAG, "[%s] %sindoor Status menu CFM is missing or not numeric", wall.c_str(), from_.c_str());
       }
     }
     if (nt == 0x02 && p[1] == 0x06 && p[2] == 0x00) {
@@ -859,11 +970,11 @@ class Monitor {
     }
     char raw[768];
     to_hex(p, plen, raw, sizeof(raw));
-    ESP_LOGI(TAG, "[%s] USER MENU node-type=%02X main=%u sub=%u offset=%u max=%u decoded: %s",
-             wall.c_str(), nt, unsigned(p[1]), unsigned(p[2]),
+    ESP_LOGI(TAG, "[%s] %sUSER MENU node-type=%02X main=%u sub=%u offset=%u max=%u decoded: %s",
+             wall.c_str(), from_.c_str(), nt, unsigned(p[1]), unsigned(p[2]),
              unsigned(offset), unsigned(p[5]), text.c_str());
-    ESP_LOGI(TAG, "[%s] USER MENU RAW node-type=%02X main=%u sub=%u offset=%u payload[%u]: %s",
-             wall.c_str(), nt, unsigned(p[1]), unsigned(p[2]), unsigned(offset),
+    ESP_LOGI(TAG, "[%s] %sUSER MENU RAW node-type=%02X main=%u sub=%u offset=%u payload[%u]: %s",
+             wall.c_str(), from_.c_str(), nt, unsigned(p[1]), unsigned(p[2]), unsigned(offset),
              unsigned(plen), raw);
   }
 
@@ -885,8 +996,8 @@ class Monitor {
     if (by_length && by_length != nt) {
       const uint16_t key = uint16_t(nt) << 8 | p[1];
       if (key != status_mismatch_warned_) {
-        ESP_LOGW(TAG, "[%s] status record length %u belongs to node type %02X, not %02X: not decoded",
-                 wall.c_str(), unsigned(p[1]), by_length, nt);
+        ESP_LOGW(TAG, "[%s] %sstatus record length %u belongs to node type %02X, not %02X: not decoded",
+                 wall.c_str(), from_.c_str(), unsigned(p[1]), by_length, nt);
         status_mismatch_warned_ = key;
       }
       return;
@@ -903,7 +1014,7 @@ class Monitor {
                fan_mode_name(d[4]), pct(d[5]), pct(d[17]), cfm, d[6], pct(d[2]), pct(d[15]),
                pct(d[3]), pct(d[16]), pct(d[8]), pct(d[9]), pct(d[10]),
                pct(d[11]), pct(d[12]), pct(d[21]), d[0], d[1]);
-      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_indoor_line_ = line; }
+      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s%s", wall.c_str(), from_.c_str(), line); last_indoor_line_ = line; }
       indoor_type = "gas furnace";
       indoor_cfm = cfm; indoor_fan_pct = pct(d[17]); indoor_fan_mode = fan_mode_name(d[4]);
       indoor_heat_pct = pct(d[2]); indoor_heat_actual = pct(d[15]); indoor_cool_actual = pct(d[16]);
@@ -920,7 +1031,7 @@ class Monitor {
                "emergency %.1f%% aux %.1f%% | humid %.1f%% dehum %.1f%% | faults %02X/%02X",
                fan_mode_name(d[3]), pct(d[4]), pct(d[15]), cfm, pct(d[2]), pct(d[7]), pct(d[8]), pct(d[9]),
                pct(d[10]), pct(d[11]), d[0], d[1]);
-      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_indoor_line_ = line; }
+      if (line != last_indoor_line_) { ESP_LOGI(TAG, "[%s] %s%s", wall.c_str(), from_.c_str(), line); last_indoor_line_ = line; }
       indoor_type = "air handler";
       indoor_cfm = cfm; indoor_fan_pct = pct(d[15]); indoor_fan_mode = fan_mode_name(d[3]);
       indoor_heat_pct = pct(d[2]);
@@ -935,7 +1046,7 @@ class Monitor {
                "HEAT PUMP: heat %.1f%% (actual %.1f%%) cool %.1f%% (actual %.1f%%) defrost %.1f%% fan %.1f%% "
                "dehum %.1f%% | faults %02X/%02X",
                pct(d[2]), pct(d[5]), pct(d[3]), pct(d[6]), pct(d[7]), pct(d[8]), pct(d[4]), d[0], d[1]);
-      if (line != last_hp_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_hp_line_ = line; }
+      if (line != last_hp_line_) { ESP_LOGI(TAG, "[%s] %s%s", wall.c_str(), from_.c_str(), line); last_hp_line_ = line; }
       hp_heat_actual = pct(d[5]); hp_cool_actual = pct(d[6]); this->hp_defrost = d[7] > 0;
       hp_fault_crit = d[0]; hp_fault_minor = d[1];
       hp_dehum_pct = pct(d[4]); hp_dehum_actual = pct(d[11]);
@@ -943,7 +1054,7 @@ class Monitor {
       edge("DEFROST (heat pump)", d[7] > 0, hp_defrost_edge, pct(d[7]));
       defrost_hp_ = hp_defrost_edge;
       if ((d[0] || d[1]) && !hp_fault_logged_) {
-        ESP_LOGW(TAG, "[%s] HEAT PUMP FAULT critical=%02X minor=%02X", wall.c_str(), d[0], d[1]);
+        ESP_LOGW(TAG, "[%s] %sHEAT PUMP FAULT critical=%02X minor=%02X", wall.c_str(), from_.c_str(), d[0], d[1]);
         hp_fault_logged_ = true;
       }
       if (!d[0] && !d[1]) hp_fault_logged_ = false;
@@ -954,7 +1065,7 @@ class Monitor {
                  "display MDI[7..8]=%02X:%02X time MDI[12..13]=%02X:%02X",
                  p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], d[7], d[8], d[12], d[13]);
         if (!repeat_line_(0xFFFFFFFFu, "THERMOSTAT STATUS raw", raw))
-          ESP_LOGD(TAG, "[%s] THERMOSTAT STATUS raw %s", wall.c_str(), raw);
+          ESP_LOGD(TAG, "[%s] %sTHERMOSTAT STATUS raw %s", wall.c_str(), from_.c_str(), raw);
       }
       stat_display_temp_raw = float((uint16_t(d[7]) << 8) | d[8]);
       // Display Temperature (CmdRef Table 160, MDI bytes 7-8): 0000 wwwwwwww ffff,
@@ -965,19 +1076,34 @@ class Monitor {
         stat_room_f = (t & 0xF000) ? NAN : float(t) / 16.0f;
       }
       stat_heat_sp = d[9]; stat_cool_sp = d[10];
-      if (n >= 6) stat_humidification_sp = d[5];
+      if (n >= 5) stat_humidification_sp = d[4];
+      if (n >= 6) stat_dehumidification_sp = d[5];
+      if (n >= 12) stat_clock_dow = d[11];
+      if (n >= 13) stat_clock_hour = d[12];
+      if (n >= 14) stat_clock_min = d[13];
+      if (n >= 15) stat_clock_sec = d[14];
+      if (n >= 28) { stat_clock_year = d[25]; stat_clock_month = d[26]; stat_clock_date = d[27]; }
       if (n >= 29) stat_rh = d[28];
       if (n >= 3) stat_system_mode = d[2];
       if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: room %.4fF (display raw 0x%04X, %s) rh %.0f%% humidification target %u%% (%s) "
+               "THERMOSTAT STATUS: room %.4fF (display raw 0x%04X, %s) rh %.0f%% humidify sp %u%% dehumidify sp %u%% "
                "setpoints heat %.0f cool %.0f "
                "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
                stat_room_f, unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
-               unsigned(stat_humidification_sp), stat_humidification_sp == 0 ? "disabled" : "enabled", stat_heat_sp,
+               unsigned(stat_humidification_sp), unsigned(stat_dehumidification_sp), stat_heat_sp,
                stat_cool_sp, d[6], d[2], stat_fan_setting, d[0], d[1]);
-      if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s", wall.c_str(), line); last_stat_line_ = line; }
+      if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s%s", wall.c_str(), from_.c_str(), line); last_stat_line_ = line; }
+      // The clock is logged on its own line so that it changing every minute
+      // does not make the status line above count as "changed".
+      if (n >= 15) {
+        const std::string clock = stat_clock_time() + " " + stat_clock_date_str();
+        if (clock != last_stat_clock_line_) {
+          ESP_LOGD(TAG, "[%s] %sTHERMOSTAT CLOCK: %s", wall.c_str(), from_.c_str(), clock.c_str());
+          last_stat_clock_line_ = clock;
+        }
+      }
     }
   }
 
@@ -991,7 +1117,7 @@ class Monitor {
       if (uint8_t(plen - 2) <= 10) return;
       stat_temp_scale = (d[10] & 0x20) ? "fahrenheit" : "celsius";
     stat_temp_scale_id.store((d[10] & 0x20) ? TEMP_SCALE_FAHRENHEIT : TEMP_SCALE_CELSIUS);
-      ESP_LOGI(TAG, "[%s] THERMOSTAT CONFIG: display scale %s", wall.c_str(), stat_temp_scale.c_str());
+      ESP_LOGI(TAG, "[%s] %sTHERMOSTAT CONFIG: display scale %s", wall.c_str(), from_.c_str(), stat_temp_scale.c_str());
       return;
     }
     if (nt != 0x02) return;
@@ -1000,15 +1126,15 @@ class Monitor {
     indoor_btu = d[4] * 1000.0f;
     indoor_max_cfm = float((d[7] << 8) | d[8]);
     static const char *const fuel[] = {"natural-gas", "propane", "oil", "fuel?"};
-    ESP_LOGI(TAG, "[%s] FURNACE CONFIG: heat stages %u, cool stages %u (0xF=variable), %.0f BTU, "
+    ESP_LOGI(TAG, "[%s] %sFURNACE CONFIG: heat stages %u, cool stages %u (0xF=variable), %.0f BTU, "
              "blower max %.0f CFM, fuel=%s, fan speeds %u",
-             wall.c_str(), unsigned(d[1] >> 4), unsigned(d[1] & 15), indoor_btu, indoor_max_cfm,
+             wall.c_str(), from_.c_str(), unsigned(d[1] >> 4), unsigned(d[1] & 15), indoor_btu, indoor_max_cfm,
              fuel[(d[2] >> 2) & 3], unsigned(d[0] >> 4));
   }
 
   // The furnace's 0x8E response uses three strings after its 4-byte header;
   // other devices may use the standard counted MDI layout.
-  void decode_ident(uint8_t src, uint8_t nt, const uint8_t *p, uint8_t plen) {
+  void decode_ident(uint8_t /*src*/, uint8_t nt, const uint8_t *p, uint8_t plen) {
     if (plen < 7) return;
     size_t at = 4;
     auto get_str = [&](char *out, size_t cap) -> bool {
@@ -1055,8 +1181,7 @@ class Monitor {
                model[0] ? model : cname, serial[0] ? serial : "?",
                cname[0] && model[0] ? " " : "", cname[0] && model[0] ? cname : "");
     }
-    ESP_LOGI(TAG, "[%s] IDENTIFICATION from %02X (%s, type %02X): %s", wall.c_str(),
-             src, node_name(src), nt, buf);
+    ESP_LOGI(TAG, "[%s] %sIDENTIFICATION (type %02X): %s", wall.c_str(), from_.c_str(), nt, buf);
     if (nt == 0x02 || nt == 0x03) {
       indoor_ident = buf;
       indoor_model_number = model_number;
@@ -1070,7 +1195,7 @@ class Monitor {
 
   // 0x86 diagnostics replies: p[0] echoes the fault type, then null-terminated
   // ASCII fault-history entries (what the thermostat's dealer menu shows).
-  void decode_diagnostics(uint8_t src, const uint8_t *p, uint8_t plen) {
+  void decode_diagnostics(uint8_t /*src*/, const uint8_t *p, uint8_t plen) {
     if (plen < 2) return;
     char buf[200]; size_t o = 0;
     for (size_t i = 1; i < plen && o + 2 < sizeof(buf); ++i) {
@@ -1082,7 +1207,7 @@ class Monitor {
     buf[o] = 0;
     if (!o) return;
     fault_history = std::string(wall) + " " + buf;
-    ESP_LOGW(TAG, "[%s] FAULT HISTORY from %02X (%s): %s", wall.c_str(), src, node_name(src), buf);
+    ESP_LOGW(TAG, "[%s] %sFAULT HISTORY: %s", wall.c_str(), from_.c_str(), buf);
   }
 
   // 0x1E DMA-read motor replies. Fully decoded only when the preceding 0x1D
@@ -1096,17 +1221,17 @@ class Monitor {
     if (dma_mdi_ == 0x02 && dma_start_ == 0 && n >= 6) {
       motor_rpm = float((d[0] << 8) | d[1]);
       motor_cfm = float((d[4] << 8) | d[5]);
-      ESP_LOGI(TAG, "[%s] MOTOR: %.0f RPM, torque %u, %.0f CFM [%s]", wall.c_str(), motor_rpm,
+      ESP_LOGI(TAG, "[%s] %sMOTOR: %.0f RPM, torque %u, %.0f CFM [%s]", wall.c_str(), from_.c_str(), motor_rpm,
                unsigned((d[2] << 8) | d[3]), motor_cfm, hx);
     } else {
-      ESP_LOGI(TAG, "[%s] MOTOR DMA reply (mdi %02X start %u): %s", wall.c_str(),
+      ESP_LOGI(TAG, "[%s] %sMOTOR DMA reply (mdi %02X start %u): %s", wall.c_str(), from_.c_str(),
                dma_mdi_, dma_start_, hx);
     }
   }
 
   void indoor_fault(uint8_t crit, uint8_t minor) {
     if ((crit || minor) && !indoor_fault_logged_) {
-      ESP_LOGW(TAG, "[%s] %s FAULT critical=%02X minor=%02X", wall.c_str(),
+      ESP_LOGW(TAG, "[%s] %s%s FAULT critical=%02X minor=%02X", wall.c_str(), from_.c_str(),
                indoor_type == "air handler" ? "AIR HANDLER" : "FURNACE", crit, minor);
       indoor_fault_logged_ = true;
     }
@@ -1114,7 +1239,7 @@ class Monitor {
   }
 
   std::map<std::string, int64_t> flag_since_;
-  std::string last_indoor_line_, last_hp_line_, last_stat_line_;
+  std::string last_indoor_line_, last_hp_line_, last_stat_line_, last_stat_clock_line_;
   bool defrost_hp_ = false, indoor_fault_logged_ = false, hp_fault_logged_ = false;
   uint16_t status_mismatch_warned_ = 0;  // (node type << 8 | length) last warned about
   uint8_t dma_mdi_ = 0, dma_start_ = 0;  // last 0x1D request, for decoding 0x1E replies
@@ -1129,8 +1254,8 @@ class Monitor {
     char hx[MAX_FRAME * 3 + 4];
     to_hex(p, plen < 48 ? plen : 48, hx, sizeof(hx));
     if (it == last_payload_.end()) {
-      ESP_LOGI(TAG, "[%s] first %s %02X->%02X (from type %02X) len=%u: %s%s", wall.c_str(), mt_name(mt) ? mt_name(mt) : "?",
-               src, dst, nt, plen, hx, plen > 48 ? " ..." : "");
+      ESP_LOGI(TAG, "[%s] %sfirst %s (from type %02X) len=%u: %s%s", wall.c_str(), from_.c_str(), mt_name(mt) ? mt_name(mt) : "?",
+               nt, plen, hx, plen > 48 ? " ..." : "");
     } else {
       char idx[160]; size_t at = 0; idx[0] = 0;
       const size_t n = plen > it->second.size() ? plen : it->second.size();
@@ -1138,8 +1263,8 @@ class Monitor {
         const int a = i < it->second.size() ? it->second[i] : -1, b = i < plen ? p[i] : -1;
         if (a != b) at += snprintf(idx + at, sizeof(idx) - at, "%s%u", at ? "," : "", unsigned(i));
       }
-      ESP_LOGI(TAG, "[%s] CHANGED %s %02X->%02X (from type %02X) len=%u bytes[%s]: %s%s", wall.c_str(),
-               mt_name(mt) ? mt_name(mt) : "?", src, dst, nt, plen, idx, hx, plen > 48 ? " ..." : "");
+      ESP_LOGI(TAG, "[%s] %sCHANGED %s (from type %02X) len=%u bytes[%s]: %s%s", wall.c_str(), from_.c_str(),
+               mt_name(mt) ? mt_name(mt) : "?", nt, plen, idx, hx, plen > 48 ? " ..." : "");
     }
     last_payload_[key] = now;
   }

@@ -558,11 +558,22 @@ static void test_monitor_hint() {
   cn::Monitor roles;
   roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20,
                     {0x02, 0x01, 0x1E, 0}, 6000000));
-  CHECK(strcmp(roles.node_name(0xFF), "coordinator") == 0);
-  CHECK(strcmp(roles.node_name(0x01), "thermostat") == 0);
-  CHECK(strcmp(roles.node_name(0x02), "diagnostic-device") == 0);
+  CHECK(strcmp(roles.node_name(0xFF), "Network Coordinator") == 0);
+  CHECK(strcmp(roles.node_name(0x01), "Thermostat") == 0);
+  CHECK(strcmp(roles.node_name(0x02), "Diagnostic Device") == 0);
+  CHECK(roles.who(0xFF) == "FF Gas Furnace (coordinator)");
+  CHECK(roles.who(0x01) == "01 Thermostat");
+  CHECK(roles.who(0x0A) == "0A not in node list");
   roles.on_frame(mk(0x03, 0xFF, 0x02, 0, 0, 0, 0xA5, 0x14, 0x20, {0x02, 0x01, 0x05}, 6500000));
-  CHECK(strcmp(roles.node_name(0x02), "heat-pump") == 0);
+  CHECK(strcmp(roles.node_name(0x02), "Heat Pump") == 0);
+  // Before any node list: a subordinate is named from its own header node type.
+  cn::Monitor early;
+  early.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x00, 0xA0, {0x00}, 100000));
+  CHECK(early.who(0x01) == "01 Thermostat");
+  CHECK(early.who(0xFF) == "FF Network Coordinator");
+  CHECK(early.route(0xFF, 0x01) == "[FF Network Coordinator -> 01 Thermostat] ");
+  early.self_addr = 0x03;
+  CHECK(early.who(0x03) == "03 Diagnostic Device (this node)");
 
   cn::Monitor ident;
   std::vector<uint8_t> id = {0x14, 0x00, 0x10, 0x01};
@@ -784,14 +795,42 @@ static void test_humidification_status() {
   cn::Monitor monitor;
   std::vector<uint8_t> status(33, 0);
   status[1] = 31;
-  status[2 + 5] = 45;  // MDI byte 5: humidification target percentage
+  status[2 + 4] = 45;  // MDI byte 4: humidification setpoint (CmdRef Table 160)
+  status[2 + 5] = 55;  // MDI byte 5: de-humidification setpoint
   monitor.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, status, 9000000));
   CHECK(monitor.stat_humidification_sp == 45);
+  CHECK(monitor.stat_dehumidification_sp == 55);
 
-  status[2 + 5] = 0;  // zero reports "Not Enabled"
+  status[2 + 4] = 0;  // zero reports "Not Enabled"
   monitor.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, status, 10000000));
   CHECK(monitor.stat_humidification_sp == 0);
+  CHECK(monitor.stat_dehumidification_sp == 55);
   printf("humidification status ok\n");
+}
+
+static void test_thermostat_clock() {
+  // Captured on equipment (20:11:58 Monday): MDI 11..14 = 00:14:0C:00, 25..27 = 00:00:00.
+  const std::vector<uint8_t> status = {0x00, 0x1F, 0x00, 0x00, 0x03, 0x00, 0x32, 0x00, 0x44, 0x40, 0x04,
+                                       0x44, 0x49, 0x00, 0x14, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00};
+  cn::Monitor m;
+  CHECK(m.stat_clock_time().empty() && m.stat_clock_date_str().empty());
+  m.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, status, 9000000));
+  CHECK(m.stat_humidification_sp == 50 && m.stat_dehumidification_sp == 0 && m.stat_rh == 47);
+  CHECK(m.stat_clock_time() == "Mon 20:12:00");
+  CHECK(m.stat_clock_date_str() == "not set (raw y/m/d 00/00/00)");
+  // Real time 20:11:58 at the reply, read 2 s later: thermostat is 2 s ahead.
+  const int now_s = 20 * 3600 + 12 * 60;
+  CHECK(std::fabs(m.stat_clock_offset_min(now_s, 11000000) - 2.0f / 60.0f) < 0.001f);
+  // Wraps across midnight: stat 00:01, real 23:59 -> +2 min.
+  std::vector<uint8_t> late = status;
+  late[2 + 12] = 0; late[2 + 13] = 1;
+  late[2 + 25] = 26; late[2 + 26] = 11; late[2 + 27] = 14;
+  m.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, late, 20000000));
+  CHECK(std::fabs(m.stat_clock_offset_min(23 * 3600 + 59 * 60, 20000000) - 2.0f) < 0.001f);
+  CHECK(m.stat_clock_date_str() == "2026-12-14");
+  CHECK(std::isnan(m.stat_clock_offset_min(-1, 20000000)));
+  printf("thermostat clock ok\n");
 }
 
 static void test_log_only_changes() {
@@ -832,5 +871,6 @@ int main() {
   test_user_menu_decode();
   test_user_menu_fetch_expands_titles();
   test_humidification_status();
+  test_thermostat_clock();
   printf("DIAG_OK\n");
 }
