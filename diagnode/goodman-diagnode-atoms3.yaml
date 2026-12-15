@@ -16,7 +16,7 @@
 #   * "Bus node: poll thermostat status" ON -> additionally reads everything once
 #     after joining, then thermostat status + indoor Status Menu per interval.
 #   * "Thermostat: allow setting writes" ON -> allows only the documented
-#     thermostat settings (CmdRef 01/02/05/07), routed through the furnace and
+#     thermostat settings (CmdRef 01/02/05/06/07/08), routed through the furnace and
 #     checked against the thermostat's next status. Keep this OFF unless you are
 #     deliberately testing a setting change. Equipment-demand commands are not available.
 #
@@ -163,6 +163,13 @@ interval:
           auto sync_number = [](number::Number *n, float v) {
             if (!n->has_state() || n->state != v) n->publish_state(v);
           };
+          // Fan On/Auto as the thermostat acts on it: its manual fan demand (66) to the
+          // furnace, > 0 % = On. Heard on the bus, so this works without status polling.
+          static int64_t last_synced_fan_us = 0;
+          if (monitor.stat_fan_manual != 0xFF && monitor.stat_fan_manual_us != last_synced_fan_us) {
+            sync_select(id(fan_mode_write), monitor.stat_fan_manual ? "On" : "Auto");
+            last_synced_fan_us = monitor.stat_fan_manual_us;
+          }
           if (status_fresh) {
             if (status_us != last_synced_mode_status_us) {
               switch (monitor.stat_system_mode) {
@@ -174,11 +181,15 @@ interval:
                 case 5: sync_select(id(system_mode_write), "Backup (read-only)"); break;
                 default: break;
               }
-              switch (monitor.stat_fan_setting) {
-                case 0: sync_select(id(fan_mode_write), "Auto"); break;
-                case 1: sync_select(id(fan_mode_write), "On"); break;
-                case 2: sync_select(id(fan_mode_write), "Occupied On (read-only)"); break;
-                default: break;
+              // Status byte 30 only until the thermostat has sent a manual fan demand
+              // (it leaves byte 30 at 0 even with its fan on); see below.
+              if (monitor.stat_fan_manual == 0xFF) {
+                switch (monitor.stat_fan_setting) {
+                  case 0: sync_select(id(fan_mode_write), "Auto"); break;
+                  case 1: sync_select(id(fan_mode_write), "On"); break;
+                  case 2: sync_select(id(fan_mode_write), "Occupied On (read-only)"); break;
+                  default: break;
+                }
               }
               last_synced_mode_status_us = status_us;
             }
@@ -189,6 +200,10 @@ interval:
                 sync_number(id(heat_setpoint_write), heat);
               if (std::isfinite(cool) && cool >= ctd::COOL_MIN_F && cool <= ctd::COOL_MAX_F)
                 sync_number(id(cool_setpoint_write), cool);
+              // The hold control shows the working (active) setpoint.
+              const float working = monitor.stat_working_sp;
+              if (std::isfinite(working) && working >= ctd::HEAT_MIN_F && working <= ctd::COOL_MAX_F)
+                sync_number(id(permanent_hold_write), working);
               last_synced_setpoint_status_us = status_us;
             }
           }
@@ -297,6 +312,21 @@ number:
     optimistic: true
     set_action:
       - lambda: ctd::set_cool_setpoint_f(x);
+  # CmdRef 06: sets the setpoint of the mode the thermostat is in (heat or cool) and
+  # holds it there, so the schedule no longer changes it. Refused while the system is
+  # off or before the first thermostat status. "Thermostat: resume schedule" releases it.
+  - platform: comfortnet_diag
+    id: permanent_hold_write
+    name: "Thermostat: permanent hold setpoint command"
+    icon: mdi:thermometer-lock
+    unit_of_measurement: "°F"
+    mode: box
+    min_value: 55
+    max_value: 90
+    step: 1
+    optimistic: true
+    set_action:
+      - lambda: ctd::set_permanent_hold_f(x);
 
 select:
   # How much goes to the log, changeable from Home Assistant without reflashing:
@@ -548,6 +578,13 @@ text:
       - lambda: cn::monitor().mark(x);
 
 button:
+  # CmdRef 08 with 00 (hold override off): cancels a permanent or temporary hold so the
+  # thermostat follows its schedule again. Needs "Thermostat: allow setting writes" ON.
+  - platform: template
+    name: "Thermostat: resume schedule"
+    icon: mdi:calendar-clock
+    on_press:
+      - lambda: ctd::resume_schedule();
   - platform: template
     name: "Fetch all user menus"
     icon: mdi:book-open-page-variant
@@ -1287,6 +1324,20 @@ text_sensor:
                                   int64_t(ctd::node().request_every_s.load()) * 1000000)))
         return {};
       const std::string s = m.stat_clock_date_str();
+      if (s.empty()) return {};
+      return s;
+  # Status MDI byte 15: permanent / temporary / startup / programmable / none.
+  - platform: template
+    name: "Thermostat hold (via stat)"
+    icon: mdi:lock-clock
+    filters: *only_changed_text
+    update_interval: 30s
+    lambda: |-
+      auto &m = cn::monitor();
+      if (std::isnan(m.stat_value(0, esp_timer_get_time(), ctd::node().requests_enabled.load(),
+                                  int64_t(ctd::node().request_every_s.load()) * 1000000)))
+        return {};
+      const std::string s = m.stat_hold_str();
       if (s.empty()) return {};
       return s;
   # - platform: template

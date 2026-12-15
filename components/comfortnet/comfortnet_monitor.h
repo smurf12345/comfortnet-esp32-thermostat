@@ -293,6 +293,25 @@ class Monitor {
   std::atomic<uint8_t> stat_temp_scale_id{TEMP_SCALE_UNKNOWN};
   int64_t stat_status_us = 0;
   uint8_t stat_system_mode = 0xFF, stat_fan_setting = 0xFF;
+  // Fan setting as the thermostat acts on it: from its manual-mode fan demand (66, fan mode 0)
+  // to the furnace, > 0 % = 1 (On), 0 % = 0 (Auto); 0xFF until one is seen. The CTK thermostat
+  // leaves status byte 30 (stat_fan_setting) at 0 even while its fan is on.
+  uint8_t stat_fan_manual = 0xFF;
+  int64_t stat_fan_manual_us = 0;
+  // Status MDI byte 6: working (active) setpoint, degrees F.
+  float stat_working_sp = NAN;
+  // Status MDI byte 15 (CmdRef Table 160): bit 0 permanent hold, 1 temporary hold,
+  // 2 startup hold, 3 programmable hold. 0xFF = not reported yet.
+  uint8_t stat_hold_flags = 0xFF;
+  // "permanent" / "temporary" / "startup" / "programmable" / "none", "" before any status.
+  std::string stat_hold_str() const {
+    if (stat_hold_flags == 0xFF) return "";
+    if (stat_hold_flags & 0x01) return "permanent";
+    if (stat_hold_flags & 0x02) return "temporary";
+    if (stat_hold_flags & 0x04) return "startup";
+    if (stat_hold_flags & 0x08) return "programmable";
+    return "none";
+  }
   std::string heat_pump_user_menu = "";
   std::map<std::tuple<uint8_t, uint8_t, uint8_t, uint16_t>, std::string> user_menus;
   int64_t heat_pump_user_menu_us = 0;
@@ -693,7 +712,9 @@ class Monitor {
       case 0x01: what = "HEAT SETPOINT"; break;
       case 0x02: what = "COOL SETPOINT"; break;
       case 0x05: what = "SYSTEM MODE"; break;
+      case 0x06: what = "PERMANENT SETPOINT + HOLD"; break;
       case 0x07: what = "FAN KEY"; break;
+      case 0x08: what = "HOLD OVERRIDE"; break;
       case 0x5E: what = "HUMIDIFICATION SETPOINT"; break;
       case 0x62: what = "DEHUMIDIFY"; break;
       case 0x63: what = "HUMIDIFY"; break;
@@ -706,7 +727,8 @@ class Monitor {
       default: what = "control"; break;
     }
     char hx[64]; to_hex(p, plen < 16 ? plen : 16, hx, sizeof(hx));
-    const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x07 || p[0] == 0x5E;
+    const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x06 || p[0] == 0x07 ||
+                         p[0] == 0x08 || p[0] == 0x5E;
     if (setting) {
       // CmdRef §6.4-6.10: command code (2 bytes, low first), then the data byte at p[2].
       // A reply is an echo or the command code alone (§5.3.2.4; an AC 06 reply is not decoded here).
@@ -715,14 +737,20 @@ class Monitor {
         snprintf(detail, sizeof(detail), "command code only (accepted)");
       } else if (plen >= 3) {
         const uint8_t v = p[2];
-        if (p[0] == 0x01 || p[0] == 0x02) {
+        if (p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x06) {
           snprintf(detail, sizeof(detail), "value=%u F", unsigned(v));
+        } else if (p[0] == 0x08) {
+          snprintf(detail, sizeof(detail), "%s (%u)",
+                   v == 0 ? "hold off: resume schedule" : v == 1 ? "hold on" : "unsupported", unsigned(v));
         } else if (p[0] == 0x5E) {
           snprintf(detail, sizeof(detail), "data=%u (not a CmdRef command)", unsigned(v));
         } else if (p[0] == 0x05) {
           static const char *const modes[] = {"off", "cool", "auto", "heat", "backup heat"};
           snprintf(detail, sizeof(detail), "mode=%s (%u)",
                    v < sizeof(modes) / sizeof(modes[0]) ? modes[v] : "unsupported", unsigned(v));
+        } else if (plen >= 4) {
+          snprintf(detail, sizeof(detail), "mode=%s (%u) demand %.1f%%",
+                   v == 0 ? "auto" : v == 1 ? "manual/on" : "unsupported", unsigned(v), pct(p[3]));
         } else {
           snprintf(detail, sizeof(detail), "mode=%s (%u)",
                    v == 0 ? "auto" : v == 1 ? "manual/on" : "unsupported", unsigned(v));
@@ -761,6 +789,10 @@ class Monitor {
     if (!reply && src == 0x01) {
       last_command = wall + " " + what + " " + detail;
       if (p[0] == 0x62) stat_dehum_pct = demand;
+      if (p[0] == 0x66 && plen >= 5 && p[3] == 0x00) {   // manual fan = the thermostat's Fan On/Auto
+        stat_fan_manual = p[4] > 0 ? 1 : 0;
+        stat_fan_manual_us = last_frame_us;
+      }
       if (p[0] == 0x64 || p[0] == 0x65 || p[0] == 0x67) {
         stat_demand_pct = demand;
         stat_mode = demand > 0 ? (p[0] == 0x64 ? "heat" : p[0] == 0x65 ? "cool" : "emergency heat") : "idle";
@@ -1093,15 +1125,19 @@ class Monitor {
       if (n >= 28) { stat_clock_year = d[25]; stat_clock_month = d[26]; stat_clock_date = d[27]; }
       if (n >= 29) stat_rh = d[28];
       if (n >= 3) stat_system_mode = d[2];
+      if (n >= 7) stat_working_sp = d[6];
+      if (n >= 16) stat_hold_flags = uint8_t(d[15] & 0x0F);
       if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
                "THERMOSTAT STATUS: room %.4fF (display raw 0x%04X, %s) rh %.0f%% humidify sp %u%% dehumidify sp %u%% "
                "setpoints heat %.0f cool %.0f "
-               "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
+               "(working %u) op=%u fan-setting=%u fan-manual=%s hold=%s | faults %02X/%02X",
                stat_room_f, unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
                unsigned(stat_humidification_sp), unsigned(stat_dehumidification_sp), stat_heat_sp,
-               stat_cool_sp, d[6], d[2], stat_fan_setting, d[0], d[1]);
+               stat_cool_sp, d[6], d[2], stat_fan_setting,
+               stat_fan_manual == 0xFF ? "?" : stat_fan_manual ? "on" : "auto",
+               stat_hold_flags == 0xFF ? "?" : stat_hold_str().c_str(), d[0], d[1]);
       if (line != last_stat_line_) { ESP_LOGI(TAG, "[%s] %s%s", wall.c_str(), from_.c_str(), line); last_stat_line_ = line; }
       // The clock is logged on its own line so that it changing every minute
       // does not make the status line above count as "changed".

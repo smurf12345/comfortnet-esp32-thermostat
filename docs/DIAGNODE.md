@@ -97,7 +97,9 @@ The exposed settings are:
 | Heat setpoint | `01` | `55..90 °F`, whole degrees |
 | Cool setpoint | `02` | `60..90 °F`, whole degrees |
 | System mode | `05` | Off `00`, Cool `01`, Auto `02`, Heat `03` |
-| Fan mode | `07` | Auto `00`, On/manual `01` |
+| Permanent hold setpoint | `06` | heat limits in heat/auto-heat, cool limits in cool/auto-cool; refused while Off or before the first status |
+| button **Thermostat: resume schedule** | `08` | `00` only (hold off); a hold and a resume still waiting to be sent cancel each other, the later one wins |
+| Fan mode | `07` | Auto `07 00 00`; On `07 00 01 32` (with the 25 % demand the thermostat itself uses) |
 
 The limits are `HEAT_MIN_F`/`HEAT_MAX_F` and `COOL_MIN_F`/`COOL_MAX_F` in `comfortnet_diag.h` (keep the
 YAML number limits in step). The thermostat does **not** apply its installer limits to network commands:
@@ -130,7 +132,9 @@ Each setting is checked:
    anything else is logged as a warning.
 3. The node then requests thermostat status. It does this even with the poll switch OFF, and also
    10 s after the ACK if no `83` arrives.
-4. The status that comes back is compared with the value sent. The log shows
+4. The status that comes back is compared with the value sent. For `06`, the working setpoint must
+   equal the value and the Permanent Hold bit must be set. For `08`, neither the permanent nor the
+   temporary hold bit may be set. The log shows
    `thermostat setting 01 = 64 confirmed by its status` or
    `thermostat setting 01: sent 64, but its status reports 40`.
 5. No other setting is sent until that check is done or has timed out (60 s, logged as
@@ -279,6 +283,17 @@ status") without changing anything. Then try a one-degree change. Check the phys
 before testing another command. The write switch is forced OFF on reboot; turn it OFF immediately if the
 log shows a mismatch, or the thermostat does not show the expected setting.
 
+Suggested order, with the result to look for in the log after each step:
+
+| Step | Do | Expect |
+|---|---|---|
+| 1 | Heat setpoint = current value (no-op) | `thermostat setting 01 = N confirmed by its status` |
+| 2 | Heat or cool setpoint ±1 °F | confirmed; the thermostat display changes |
+| 3 | System mode, one option at a time | confirmed; `op=` in the status line (Auto shows as 2 or 4) |
+| 4 | Fan mode On, then Auto | confirmed; the thermostat sends `FAN mode=manual 25.0%`, then `0.0%`; status shows `fan-manual=on`, then `auto` (`fan-setting` stays 0 on the CTK) |
+| 5 | System in Heat or Cool. Permanent hold = current working setpoint | confirmed; **Thermostat hold (via stat)** = `permanent`, `hold=permanent` in the log |
+| 6 | **Thermostat: resume schedule** | confirmed; hold = `none`, and the setpoint follows the schedule again |
+
 Do not use the write switch for equipment demands.
 
 ## Backing out
@@ -307,7 +322,9 @@ was switched OFF stays OFF.
 | switch **Bus node: poll thermostat status** | ON = prime once, then read thermostat status + furnace Status Menu every interval |
 | switch **Thermostat: allow setting writes** | default OFF (including after reboot); gates all thermostat settings |
 | number **Bus node: poll interval** | seconds between the fast reads (15 to 600) |
-| numbers/selects **Thermostat: … command** | heat/cool setpoints and system/fan modes |
+| numbers/selects **Thermostat: … command** | heat/cool setpoints, permanent hold setpoint (shows the working setpoint), system/fan modes |
+| button **Thermostat: resume schedule** | cancel a hold (`08 00 00`); needs the write switch ON |
+| text **Thermostat hold (via stat)** | `permanent` / `temporary` / `startup` / `programmable` / `none`, from status byte 15 |
 | button **Bus node: rejoin network** | drop the address and join again (also ends a join pause) |
 | button **Bus node: log summary** | one log line with all node counters |
 | button **Fetch all user menus** | fetch wildcard titles and then each numbered Main Menu/Sub Menu |

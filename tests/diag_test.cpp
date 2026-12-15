@@ -186,8 +186,28 @@ static void test_allow_list() {
   CHECK(!ctd::allowed_out(routed(ctd::CTL_COOL_SETPOINT, 91), true));
   CHECK(ctd::allowed_out(routed(ctd::CTL_SYSTEM_MODE, 3), true));
   CHECK(!ctd::allowed_out(routed(ctd::CTL_SYSTEM_MODE, 4), true));   // backup heat excluded
-  CHECK(ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 1), true));
+  // Fan (CmdRef §6.10): Auto is 07 00 00; On must carry the % demand byte, 07 00 01 32.
+  const auto routed4 = [&](uint8_t command, uint8_t value, uint8_t extra) {
+    return raw(ctd::COORD, ctd::NODE_TYPE, 0x02, ctd::STAT_TYPE, 0x00, {command, 0x00, value, extra});
+  };
+  Out fan_on; ctd::build_setting(fan_on, 3, 2, ctd::CTL_FAN_MODE, 1);
+  CHECK(fan_on.len == 16 && fan_on.d[9] == 4 && fan_on.d[10] == 0x07 && fan_on.d[12] == 1 &&
+        fan_on.d[13] == ctd::FAN_ON_DEMAND && cn::checksum_ok(fan_on.d, fan_on.len));
+  CHECK(ctd::allowed_out(fan_on, true));
+  CHECK(ctd::allowed_out(routed4(ctd::CTL_FAN_MODE, 1, ctd::FAN_ON_DEMAND), true));
+  CHECK(!ctd::allowed_out(routed4(ctd::CTL_FAN_MODE, 1, 0xC8), true));   // other demand
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 1), true));           // the form it refused
+  CHECK(ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 0), true));
+  CHECK(!ctd::allowed_out(routed4(ctd::CTL_FAN_MODE, 0, ctd::FAN_ON_DEMAND), true));
+  CHECK(!ctd::allowed_out(routed4(ctd::CTL_HEAT_SETPOINT, 64, 0x00), true));
   CHECK(!ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 2), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_PERMANENT_HOLD, 55), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_PERMANENT_HOLD, 90), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_PERMANENT_HOLD, 54), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_PERMANENT_HOLD, 91), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_HOLD_OVERRIDE, 0), true));    // resume schedule
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_HOLD_OVERRIDE, 1), true));   // hold on: use 06
+  CHECK(!ctd::allowed_out(routed(0x3D, 0), true));                     // hold release: not offered
   CHECK(!ctd::allowed_out(routed(0x5E, 55), true));                  // not a CmdRef command
   CHECK(!ctd::allowed_out(routed(0x64, 60), true));                  // equipment demand
   // The layout that set 40 F: an extra 00 before the value (4-byte payload).
@@ -301,12 +321,15 @@ static void test_join_and_poll() {
 
 static Out next_request(Bus &b);
 
-// A thermostat status (0x82) as the monitor sees it: heat/cool setpoints at MDI
-// bytes 9/10, system state at byte 2, fan mode at byte 30 (CmdRef Table 160).
-static std::vector<uint8_t> stat_status(uint8_t heat, uint8_t cool, uint8_t state, uint8_t fan) {
+// A thermostat status (0x82) as the monitor sees it: system state at MDI byte 2,
+// working setpoint at 6, heat/cool setpoints at 9/10, hold flags at 15, fan mode at 30
+// (CmdRef Table 160).
+static std::vector<uint8_t> stat_status(uint8_t heat, uint8_t cool, uint8_t state, uint8_t fan,
+                                        uint8_t working = 0, uint8_t hold = 0) {
   std::vector<uint8_t> p(33, 0);
   p[1] = 31;
-  p[2 + 2] = state; p[2 + 9] = heat; p[2 + 10] = cool; p[2 + 30] = fan;
+  p[2 + 2] = state; p[2 + 6] = working; p[2 + 9] = heat; p[2 + 10] = cool; p[2 + 15] = hold;
+  p[2 + 30] = fan;
   return p;
 }
 
@@ -325,7 +348,9 @@ static void test_thermostat_settings() {
   CHECK(!b.nd.set_system_mode(4));
 
   // Thermostat state as its status would report it; each setting updates it.
-  uint8_t heat = 68, cool = 75, state = 3, fan = 0;
+  uint8_t heat = 68, cool = 75, state = 3, fan = 0, hold = 0;
+  bool hold_bit_works = true;   // false: the thermostat takes the setpoint but never reports the hold
+  bool fan_via_demand = false;  // true: like the CTK, fan shows only in its manual fan demand (66)
   // reply: what the coordinator relays back as 83 (echo, code only, AC 06), or nothing.
   // applied: whether the thermostat really takes the value.
   const auto send_setting = [&](uint8_t command, uint8_t value, std::vector<uint8_t> reply, bool applied) {
@@ -335,14 +360,17 @@ static void test_thermostat_settings() {
     else if (command == ctd::CTL_COOL_SETPOINT) queued = b.nd.set_cool_setpoint(value);
     else if (command == ctd::CTL_SYSTEM_MODE) queued = b.nd.set_system_mode(value);
     else if (command == ctd::CTL_FAN_MODE) queued = b.nd.set_fan_mode(value);
+    else if (command == ctd::CTL_PERMANENT_HOLD) queued = b.nd.set_permanent_hold(value);
+    else if (command == ctd::CTL_HOLD_OVERRIDE) queued = b.nd.resume_schedule();
     CHECK(queued);
     b.poll(0x03); b.run(300);  // ACK the poll; setting waits in the node's response queue
     b.poll(0x03); b.run(300);  // coordinator polls again; the setting is sent
     const Out out = b.last();
-    // To the coordinator, routed by node type 01, payload <cmd> 00 <value>.
-    const uint8_t expected[13] = {ctd::COORD, 0x03, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::NODE_TYPE,
-                                  0x03, 0x20, 0x03, command, 0x00, value};
-    CHECK(out.len == 15 && memcmp(out.d, expected, sizeof(expected)) == 0);
+    // To the coordinator, routed by node type 01, payload <cmd> 00 <value> (fan On: + 32).
+    const uint8_t plen = ctd::setting_payload_len(command, value);
+    const uint8_t expected[14] = {ctd::COORD, 0x03, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::NODE_TYPE,
+                                  0x03, 0x20, plen, command, 0x00, value, ctd::FAN_ON_DEMAND};
+    CHECK(out.len == 12 + plen && memcmp(out.d, expected, 10u + plen) == 0);
     const uint32_t sent0 = b.nd.st.controls_sent;
     CHECK(sent0 > 0);
     b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x03); b.run(300);
@@ -351,7 +379,16 @@ static void test_thermostat_settings() {
       if (command == ctd::CTL_HEAT_SETPOINT) heat = value;
       else if (command == ctd::CTL_COOL_SETPOINT) cool = value;
       else if (command == ctd::CTL_SYSTEM_MODE) state = value == 2 ? 4 : value;  // Auto shows as Auto-Heat
-      else fan = value;
+      else if (command == ctd::CTL_PERMANENT_HOLD) {
+        if (state == 1 || state == 2) cool = value; else heat = value;
+        if (hold_bit_works) hold = 0x01;
+      } else if (command == ctd::CTL_HOLD_OVERRIDE) {
+        hold = 0;
+      } else if (fan_via_demand) {
+        // The thermostat tells the furnace: 66 00 <refresh> <manual> <25 % or 0> <rate>.
+        cn::monitor().on_frame(mk(0xFF, ctd::THERMOSTAT_ADDR, 0x02, 0x01, 0x66, 0x00, ctd::STAT_TYPE, 0x03,
+                                  0x20, {0x66, 0x00, 0xA0, 0x00, uint8_t(value ? 0x32 : 0x00), 0xC8}, b.now));
+      } else fan = value;
     }
     // A second setting may be queued now, but must wait until this one is checked.
     CHECK(b.nd.set_fan_mode(1));
@@ -370,19 +407,21 @@ static void test_thermostat_settings() {
     CHECK(b.nd.check_setting_result() == 0);    // nothing to compare yet
     CHECK(b.nd.st.controls_sent == sent0);      // the fan setting waited
     b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x02); b.run(2000);
-    const std::vector<uint8_t> st = stat_status(heat, cool, state, fan);
+    const uint8_t working = (state == 1 || state == 2) ? cool : heat;
+    const std::vector<uint8_t> st = stat_status(heat, cool, state, fan, working, hold);
     cn::monitor().on_frame(mk(0xFF, ctd::THERMOSTAT_ADDR, 0x02, 0x02, 0x02, 0x00, ctd::STAT_TYPE, 0x82, 0x20,
                               st, b.now));
     b.rx(mk(0x03, ctd::COORD, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::STAT_TYPE, 0x82, 0x20, st, b.now));
     b.run(300);
     const int result = b.nd.check_setting_result();
-    CHECK(result == (applied ? 1 : -1));
+    CHECK(result == (applied && hold_bit_works ? 1 : -1));
     CHECK(b.nd.check_setting_result() == 0);    // reported once
     // The queued fan setting goes out at the next poll, then is dropped for the next case.
     b.poll(0x03); b.run(300); b.poll(0x03); b.run(300);
-    CHECK(b.last().d[7] == 0x03 && b.last().d[10] == ctd::CTL_FAN_MODE && b.last().d[12] == 1);
+    CHECK(b.last().d[7] == 0x03 && b.last().d[10] == ctd::CTL_FAN_MODE && b.last().d[12] == 1 &&
+          b.last().d[9] == 4 && b.last().d[13] == ctd::FAN_ON_DEMAND);
     b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x03); b.run(300);
-    fan = 1;
+    if (!fan_via_demand) fan = 1;
     b.nd.set_controls_enabled(false); b.nd.set_controls_enabled(true);
     for (int i = 0; i < 31; ++i) { b.poll(0x03); b.run(2000); }   // its check times out (60 s)
     CHECK(b.nd.outbox_size() == 0 && b.nd.state == State::ADDRESSED);
@@ -396,6 +435,56 @@ static void test_thermostat_settings() {
   send_setting(ctd::CTL_HEAT_SETPOINT, 66, {0x01, 0x00, 66}, false);         // acked but not applied
   CHECK(b.nd.st.controls_confirmed.load() == 4 && b.nd.st.controls_mismatched.load() == 1);
   CHECK(b.nd.st.controls_unverified == 5);   // the five follow-up fan settings, never read back
+
+  // Permanent hold (06): the limits follow the thermostat's current mode, as last reported.
+  cn::Monitor &mon = cn::monitor();
+  mon.stat_system_mode = 0;      // off: the thermostat would ignore it
+  CHECK(!b.nd.set_permanent_hold(66));
+  mon.stat_system_mode = 0xFF;   // no status yet
+  CHECK(!b.nd.set_permanent_hold(66));
+  mon.stat_system_mode = 3;      // heat: 55..90
+  CHECK(!b.nd.set_permanent_hold(54));
+  state = 3;
+  send_setting(ctd::CTL_PERMANENT_HOLD, 55, {0xAC, 0x06}, true);
+  CHECK(b.nd.st.controls_confirmed.load() == 5 && hold == 0x01);
+  mon.stat_system_mode = 1;      // cool: 60..90
+  CHECK(!b.nd.set_permanent_hold(58));
+  hold = 0; state = 1;
+  send_setting(ctd::CTL_PERMANENT_HOLD, 74, {0x06, 0x00, 74}, true);
+  CHECK(b.nd.st.controls_confirmed.load() == 6);
+  // Setpoint taken, but the status shows no permanent hold: reported as a mismatch.
+  hold = 0; hold_bit_works = false;
+  send_setting(ctd::CTL_PERMANENT_HOLD, 76, {0xAC, 0x06}, true);
+  CHECK(b.nd.st.controls_confirmed.load() == 6 && b.nd.st.controls_mismatched.load() == 2);
+  CHECK(mon.stat_hold_str() == "none" && mon.stat_working_sp == 76);
+
+  // Resume schedule (08 00 00): confirmed once neither hold bit is set.
+  hold_bit_works = true; hold = 0x01;
+  send_setting(ctd::CTL_HOLD_OVERRIDE, 0, {0xAC, 0x06}, true);
+  CHECK(b.nd.st.controls_confirmed.load() == 7 && mon.stat_hold_str() == "none");
+  // Acknowledged, but a temporary hold is still reported: a mismatch.
+  hold = 0x02;
+  send_setting(ctd::CTL_HOLD_OVERRIDE, 0, {0x08, 0x00, 0x00}, false);
+  CHECK(b.nd.st.controls_mismatched.load() == 3);
+  // Hold, then resume before the hold went out: only the later request is sent.
+  CHECK(b.nd.set_permanent_hold(80) && b.nd.resume_schedule());
+  b.poll(0x03); b.run(300); b.poll(0x03); b.run(300);
+  CHECK(b.last().d[7] == 0x03 && b.last().d[10] == ctd::CTL_HOLD_OVERRIDE && b.last().d[12] == 0);
+  b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x03); b.run(300);
+  for (int i = 0; i < 31; ++i) { b.poll(0x03); b.run(2000); }   // its check times out
+  for (const Sent &x : b.sent)
+    CHECK(!(x.o.d[7] == 0x03 && x.o.d[10] == ctd::CTL_PERMANENT_HOLD && x.o.d[12] == 80));
+
+  // Fan like the CTK thermostat: status byte 30 stays 0, the manual fan demand (66) it
+  // sends the furnace shows the setting. A refused On (52 55 54, not applied) is a mismatch.
+  fan_via_demand = true; fan = 0;
+  CHECK(mon.stat_fan_manual == 0xFF);
+  send_setting(ctd::CTL_FAN_MODE, 1, {0x52, 0x55, 0x54}, false);
+  CHECK(b.nd.st.controls_mismatched.load() == 4);
+  send_setting(ctd::CTL_FAN_MODE, 1, {0xAC, 0x06}, true);
+  CHECK(mon.stat_fan_manual == 1 && mon.stat_fan_setting == 0 && b.nd.st.controls_confirmed.load() == 8);
+  send_setting(ctd::CTL_FAN_MODE, 0, {0xAC, 0x06}, true);
+  CHECK(mon.stat_fan_manual == 0 && b.nd.st.controls_confirmed.load() == 9);
 
   // A frame from the thermostat itself, addressed to us, is ignored: only the
   // coordinator talks to a subordinate.
@@ -1053,6 +1142,18 @@ static void test_humidification_status() {
   printf("humidification status ok\n");
 }
 
+static void test_hold_status() {
+  cn::Monitor m;
+  CHECK(m.stat_hold_str().empty() && std::isnan(m.stat_working_sp));
+  m.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, stat_status(64, 73, 3, 0, 64, 0x01), 9000000));
+  CHECK(m.stat_hold_str() == "permanent" && m.stat_working_sp == 64);
+  m.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, stat_status(64, 73, 3, 0, 64, 0x02), 9100000));
+  CHECK(m.stat_hold_str() == "temporary");
+  m.on_frame(mk(0xFF, 0x01, 0x02, 0, 0, 0, 0x01, 0x82, 0x20, stat_status(64, 73, 3, 0, 64, 0xF0), 9200000));
+  CHECK(m.stat_hold_str() == "none");   // spare bits ignored
+  printf("hold status ok\n");
+}
+
 static void test_thermostat_clock() {
   // Captured on equipment (20:11:58 Monday): MDI 11..14 = 00:14:0C:00, 25..27 = 00:00:00.
   const std::vector<uint8_t> status = {0x00, 0x1F, 0x00, 0x00, 0x03, 0x00, 0x32, 0x00, 0x44, 0x40, 0x04,
@@ -1120,5 +1221,6 @@ int main() {
   test_user_menu_fetch_expands_titles();
   test_humidification_status();
   test_thermostat_clock();
+  test_hold_status();
   printf("DIAG_OK\n");
 }

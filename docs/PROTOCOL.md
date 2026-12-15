@@ -108,7 +108,7 @@ interpretation to setting commands.
 
 Command codes and payloads are from the ClimateTalk Command Reference §6.4–6.10 (Tables 20–30). The
 HVAC profile (§9.1.1, Table 6) requires a thermostat to accept these commands from a diagnostic or
-gateway device. The diagnostic node implements these four commands, with a separate write-enable switch
+gateway device. The diagnostic node implements these six commands, with a separate write-enable switch
 that is OFF by default:
 
 | Payload command | Meaning | Data byte |
@@ -116,10 +116,22 @@ that is OFF by default:
 | `01 00` | Heat setpoint | Fahrenheit degree, whole number |
 | `02 00` | Cool setpoint | Fahrenheit degree, whole number |
 | `05 00` | System switch | Off `00`, Cool `01`, Auto `02`, Heat `03` |
-| `07 00` | Fan key selection | Auto `00`, On/manual `01` (optional 2nd data byte: % demand) |
+| `06 00` | Permanent setpoint + hold (§6.9) | Fahrenheit degree for the **current** mode's setpoint |
+| `07 00` | Fan key selection (§6.10) | Auto `00`; On `01` **plus** a % demand byte: `07 00 01 32` (25 %) |
+| `08 00` | Hold override (§6.11) | `00` only: hold off, back to the schedule ("resume schedule") |
 
 The payload is **three bytes**: the command code (low byte first), then the data byte. Setpoints are
 plain whole °F, the same encoding as status MDI bytes 9/10. Example: 64 °F heat is `01 00 40`.
+
+**Fan exception.** Fan On carries the optional Fan Definition byte (% demand, 0.5 % steps), so its
+payload is four bytes. The CTK thermostat refused the three-byte `07 00 01` with a `52 55 54` reply
+(not an echo or `AC 06`) and did not turn the fan on. When Fan On is pressed on its own screen it
+sends the furnace `66 00 A0 00 32 C8` (manual fan, 25 %, 10-minute refresh), and Auto sends
+`66 00 00 00 00 C8`; the node uses the same 25 % (`32`). Fan Auto stays `07 00 00`.
+
+This thermostat leaves status MDI byte 30 (Fan Mode Setting) at `0` even while its fan is on, so
+the fan setting is read from its manual (`66`, fan mode `00`) demands to the furnace instead:
+demand above 0 % = On, 0 % = Auto.
 
 Subordinates may only send to the coordinator (Networking Spec §6.3). So the frame goes to `FF`
 with send method `02` (route by node type), send parameter `01` (thermostat) and parameter 2 `00`,
@@ -140,7 +152,20 @@ Example with the diagnostic node at address `03`, 64 °F heat:
 > the node. The BCD theory tried at the time (commit 29d4dec, reverted) was a red herring.
 
 Limits: heat 55–90 °F (the thermostat's installer minimum is 55, and network writes bypass it), cool
-60–90 °F. System mode excludes backup/emergency heat. `5E` (humidification) is not a CmdRef command
+60–90 °F. System mode excludes backup/emergency heat.
+
+`06` sets the active setpoint and places the thermostat in HOLD, so its schedule stops changing it
+(`01`/`02` change the setpoint only until the next program period). The spec does not say whether it
+applies to heat or cool; it is the current mode's setpoint. While the system is Off the thermostat ACKs
+it and ignores it (§6.9). So the node applies the heat or cool limits according to the last reported
+system state, and refuses the command while the system is Off or before any status has arrived. Check it in the status:
+working setpoint (MDI byte 6) equals the value, and Permanent Hold (byte 15, bit 0) is set. Byte 15
+bits 1–3 are temporary, startup and programmable hold.
+
+`08 00 00` (Hold Override, disable) cancels a hold so the schedule takes over again. HVAC profile §9.1.1.3
+describes Hold Override as returning "the setpoint to the temperature per the thermostat schedule".
+Only `00` is allowed, because `06` already sets a hold. The node confirms it when neither the permanent
+nor the temporary hold bit (byte 15 bits 0–1) is set. `3D` (Hold Release, for holds after a power failure) is not sent. `5E` (humidification) is not a CmdRef command
 code and is not sent. The `5A` configuration command is not sent either.
 
 ### Equipment demands

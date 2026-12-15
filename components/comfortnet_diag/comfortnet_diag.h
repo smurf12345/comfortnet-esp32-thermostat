@@ -27,7 +27,9 @@
 // Optional thermostat settings are available only behind a separate, default-OFF
 // switch and a strict allow-list. The diagnostic node cannot send
 // equipment demands or arbitrary control payloads. Settings are routed like reads:
-//   FF<-addr  hdr 02 01 00  msg 03  payload 01 00 <F>  (heat setpoint; 02 cool, 05 mode, 07 fan)
+//   FF<-addr  hdr 02 01 00  msg 03  payload 01 00 <F>  (heat setpoint; 02 cool, 05 mode,
+//                                                       06 permanent hold, 07 fan,
+//                                                       08 00 00 = resume schedule)
 // and are checked afterwards against a fresh thermostat status.
 //
 // Three independent switches, OFF until turned on:
@@ -68,7 +70,13 @@ constexpr uint8_t STAT_TYPE = 0x01;  // node type we ask about
 constexpr uint8_t CTL_HEAT_SETPOINT = 0x01;
 constexpr uint8_t CTL_COOL_SETPOINT = 0x02;
 constexpr uint8_t CTL_SYSTEM_MODE = 0x05;
-constexpr uint8_t CTL_FAN_MODE = 0x07;
+constexpr uint8_t CTL_PERMANENT_HOLD = 0x06;  // CmdRef §6.9: set the active setpoint and hold it
+constexpr uint8_t CTL_HOLD_OVERRIDE = 0x08;   // CmdRef §6.11: 00 = hold off (back to the schedule)
+constexpr uint8_t CTL_FAN_MODE = 0x07;          // CmdRef §6.10 Fan Key Selection: 00 auto, 01 on
+// Fan "On" carries the optional Fan Definition byte (% demand, 0.5 % steps). The thermostat
+// refuses 07 00 01 without it (it answered 52 55 54), and pressing Fan On on its own screen
+// makes it send the furnace a manual fan demand of 0x32 = 25 %, so that is what we ask for.
+constexpr uint8_t FAN_ON_DEMAND = 0x32;
 // Setpoint limits enforced here. The thermostat does not apply its installer
 // limits to network commands (a malformed write set 40 F under a 55 F installer
 // minimum), so these must not be looser than the installer settings.
@@ -166,7 +174,12 @@ inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
     case CTL_HEAT_SETPOINT: return value >= HEAT_MIN_F && value <= HEAT_MAX_F;
     case CTL_COOL_SETPOINT: return value >= COOL_MIN_F && value <= COOL_MAX_F;
     case CTL_SYSTEM_MODE: return value <= 3;  // Off, Cool, Auto, Heat; backup heat intentionally excluded
+    // Applies to the active mode's setpoint, so either range; queue_setting() narrows it to the mode.
+    case CTL_PERMANENT_HOLD:
+      return value >= (HEAT_MIN_F < COOL_MIN_F ? HEAT_MIN_F : COOL_MIN_F) &&
+             value <= (HEAT_MAX_F > COOL_MAX_F ? HEAT_MAX_F : COOL_MAX_F);
     case CTL_FAN_MODE: return value <= 1;     // Auto or manual/On
+    case CTL_HOLD_OVERRIDE: return value == 0;  // disable only ("resume schedule"); holds go through 06
     default: return false;
   }
 }
@@ -174,12 +187,16 @@ inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
 // Set Control Command (message 03) for the thermostat, routed through the
 // coordinator. Subordinates may only send to the coordinator (CT-485 Networking
 // §6.3), so it goes to FF with send method 2 (by node type), parameter 01
-// (thermostat), parameter 2 = 0. Payload (CmdRef §6.4-6.10): 2-byte command code
+// (thermostat), parameter 2 = 0. Payload (CmdRef §6.4-6.11): 2-byte command code
 // low byte first, then one data byte: 3 bytes in all, e.g. 01 00 40 = heat 64 F.
+// The one exception is fan On (§6.10, Table 30), which adds the % demand: 07 00 01 32.
+inline uint8_t setting_payload_len(uint8_t command, uint8_t value) {
+  return command == CTL_FAN_MODE && value == 1 ? 4 : 3;
+}
 inline uint16_t build_setting(Out &o, uint8_t src, uint8_t subnet, uint8_t command, uint8_t value) {
-  const uint8_t payload[3] = {command, 0x00, value};
-  return build(o, COORD, src, subnet, 0x02, STAT_TYPE, 0x00, 0x03, 0x20, payload, sizeof(payload),
-               "thermostat setting");
+  const uint8_t payload[4] = {command, 0x00, value, FAN_ON_DEMAND};
+  return build(o, COORD, src, subnet, 0x02, STAT_TYPE, 0x00, 0x03, 0x20, payload,
+               setting_payload_len(command, value), "thermostat setting");
 }
 
 inline bool allowed_out(const Out &o, bool controls_enabled = false) {
@@ -199,10 +216,12 @@ inline bool allowed_out(const Out &o, bool controls_enabled = false) {
              o.d[13] == 0x00 && o.d[14] == 0x00 && o.d[15] == 0xF0;
     }
     case 0x03: {  // thermostat setting, exactly as build_setting() makes it
-      return controls_enabled && o.len == 15 && o.d[0] == COORD && o.d[1] != 0 &&
+      const uint8_t plen = setting_payload_len(o.d[10], o.d[12]);
+      return controls_enabled && o.len == 12 + plen && o.d[0] == COORD && o.d[1] != 0 &&
              o.d[1] != THERMOSTAT_ADDR && o.d[2] != 0 && o.d[3] == 0x02 && o.d[4] == STAT_TYPE &&
-             o.d[5] == 0 && o.d[6] == NODE_TYPE && o.d[9] == 3 && o.d[11] == 0 &&
-             thermostat_setting_value_allowed(o.d[10], o.d[12]);
+             o.d[5] == 0 && o.d[6] == NODE_TYPE && o.d[9] == plen && o.d[11] == 0 &&
+             thermostat_setting_value_allowed(o.d[10], o.d[12]) &&
+             (plen == 3 || o.d[13] == FAN_ON_DEMAND);
     }
     default:
       return false;
@@ -254,6 +273,8 @@ class Node {
   bool set_heat_setpoint(uint8_t value) { return queue_setting(CTL_HEAT_SETPOINT, value); }
   bool set_cool_setpoint(uint8_t value) { return queue_setting(CTL_COOL_SETPOINT, value); }
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
+  bool set_permanent_hold(uint8_t value) { return queue_setting(CTL_PERMANENT_HOLD, value); }
+  bool resume_schedule() { return queue_setting(CTL_HOLD_OVERRIDE, 0); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
   // Main loop (same thread as the monitor): compare the thermostat status that came
   // in after our read-back request with the setting we sent. Logs the result once.
@@ -271,7 +292,34 @@ class Node {
       case CTL_COOL_SETPOINT: have = m.stat_cool_sp; ok = have == want; break;
       // Status byte 2 (CmdRef Table 160) reports Auto as 2 (Auto-Cool) or 4 (Auto-Heat).
       case CTL_SYSTEM_MODE: have = m.stat_system_mode; ok = have == want || (want == 2 && have == 4); break;
-      case CTL_FAN_MODE: have = m.stat_fan_setting; ok = have == want; break;
+      // This thermostat leaves status byte 30 at 0 even with the fan on, so its last manual
+      // fan demand (66) to the furnace is used when there is one: > 0 % = On, 0 % = Auto.
+      case CTL_FAN_MODE:
+        have = m.stat_fan_manual != 0xFF ? m.stat_fan_manual : m.stat_fan_setting;
+        ok = have == want;
+        break;
+      // Working setpoint (MDI byte 6) at the value, and the permanent-hold bit (byte 15 bit 0) set.
+      case CTL_PERMANENT_HOLD:
+        have = m.stat_working_sp;
+        ok = have == want && m.stat_hold_flags != 0xFF && (m.stat_hold_flags & 0x01);
+        if (have == want && !ok) {
+          ++st.controls_mismatched;
+          ev('W', "thermostat setting 06: working setpoint is %u, but its status reports no permanent hold (%s)",
+             want, m.stat_hold_str().c_str());
+          return -1;
+        }
+        break;
+      // Hold off: neither the permanent nor the temporary hold bit (byte 15 bits 0-1) is set.
+      case CTL_HOLD_OVERRIDE:
+        have = m.stat_hold_flags;
+        ok = m.stat_hold_flags != 0xFF && (m.stat_hold_flags & 0x03) == 0;
+        if (!ok) {
+          ++st.controls_mismatched;
+          ev('W', "thermostat setting 08 (resume schedule): its status still reports a %s hold",
+             m.stat_hold_str().c_str());
+          return -1;
+        }
+        break;
       default: break;
     }
     if (ok) {
@@ -631,11 +679,14 @@ class Node {
     PENDING_MODE = 1u << 0,
     PENDING_HEAT = 1u << 1,
     PENDING_COOL = 1u << 2,
-    PENDING_FAN = 1u << 3
+    PENDING_FAN = 1u << 3,
+    PENDING_HOLD = 1u << 4,
+    PENDING_RESUME = 1u << 5
   };
   std::atomic<bool> control_joined_{false};
   std::atomic<uint8_t> control_pending_{0};
-  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0};
+  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0}, pending_hold_{68},
+      pending_resume_{0};
   // The setting in flight (bus task), and the one being checked (shared with the main loop).
   uint8_t sent_cmd_ = 0, sent_value_ = 0;
   int64_t verify_read_at_ = 0;                       // bus task: when to ask for status (0 = no)
@@ -796,6 +847,23 @@ class Node {
       ev('W', "thermostat setting %02X rejected: value %u is outside the allow-list", command, value);
       return false;
     }
+    // A permanent hold sets the setpoint of the mode the thermostat is in, so it gets that
+    // mode's limits. Off: the thermostat would ACK and ignore it (CmdRef §6.9); unknown: no
+    // way to pick the limits. Both are refused.
+    if (command == CTL_PERMANENT_HOLD) {
+      const uint8_t mode = cn::monitor().stat_system_mode;
+      const bool heat = mode == 3 || mode == 4 || mode == 5;   // heat, auto-heat, backup heat
+      const bool cool = mode == 1 || mode == 2;                // cool, auto-cool
+      if (!heat && !cool) {
+        ev('W', "thermostat setting 06 rejected: system mode is %s; a hold needs heat, cool or auto",
+           mode == 0 ? "off" : "not known yet (no thermostat status)");
+        return false;
+      }
+      if (heat ? (value < HEAT_MIN_F || value > HEAT_MAX_F) : (value < COOL_MIN_F || value > COOL_MAX_F)) {
+        ev('W', "thermostat setting 06 rejected: %u is outside the %s limits", value, heat ? "heat" : "cool");
+        return false;
+      }
+    }
     uint8_t bit;
     std::atomic<uint8_t> *slot;
     switch (command) {
@@ -803,8 +871,13 @@ class Node {
       case CTL_COOL_SETPOINT: bit = PENDING_COOL; slot = &pending_cool_; break;
       case CTL_SYSTEM_MODE: bit = PENDING_MODE; slot = &pending_mode_; break;
       case CTL_FAN_MODE: bit = PENDING_FAN; slot = &pending_fan_; break;
+      case CTL_PERMANENT_HOLD: bit = PENDING_HOLD; slot = &pending_hold_; break;
+      case CTL_HOLD_OVERRIDE: bit = PENDING_RESUME; slot = &pending_resume_; break;
       default: return false;
     }
+    // A hold and a resume cancel each other while still queued: the later request wins.
+    if (bit == PENDING_HOLD) control_pending_.fetch_and(uint8_t(~PENDING_RESUME));
+    if (bit == PENDING_RESUME) control_pending_.fetch_and(uint8_t(~PENDING_HOLD));
     slot->store(value);
     control_pending_.fetch_or(bit);
     return true;
@@ -822,6 +895,10 @@ class Node {
       bit = PENDING_HEAT; command = CTL_HEAT_SETPOINT; value = pending_heat_.load();
     } else if (pending & PENDING_COOL) {
       bit = PENDING_COOL; command = CTL_COOL_SETPOINT; value = pending_cool_.load();
+    } else if (pending & PENDING_HOLD) {
+      bit = PENDING_HOLD; command = CTL_PERMANENT_HOLD; value = pending_hold_.load();
+    } else if (pending & PENDING_RESUME) {
+      bit = PENDING_RESUME; command = CTL_HOLD_OVERRIDE; value = pending_resume_.load();
     } else {
       bit = PENDING_FAN; command = CTL_FAN_MODE; value = pending_fan_.load();
     }
@@ -832,7 +909,7 @@ class Node {
     queue_reply(o);
     sent_cmd_ = command; sent_value_ = value;
     ev('I', "queued thermostat setting %02X value %u (via coordinator: payload %s)", command, value,
-       hex(o.d + 10, 3).c_str());
+       hex(o.d + 10, o.d[9]).c_str());
   }
   // The coordinator took our setting for routing: from now on, check its effect.
   void start_verify(int64_t end) {
@@ -848,10 +925,13 @@ class Node {
     const bool echo = n >= 2 && p[0] == sent_cmd_ && p[1] == 0x00;
     const bool confirm = n == 2 && p[0] == 0xAC && p[1] == 0x06;
     if (!echo && !confirm)
-      ev('W', "thermostat answered setting %02X with %s (not an echo or AC 06)", sent_cmd_, hex(p, n).c_str());
+      ev('W', "thermostat answered setting %02X with %s (not an echo or AC 06: probably refused)", sent_cmd_,
+         hex(p, n).c_str());
     else if (echo && n >= 3 && p[2] != sent_value_)
       ev('W', "thermostat echoed setting %02X with value %u, not %u", sent_cmd_, p[2], sent_value_);
-    if (verify_since_us_.load() && verify_read_at_) verify_read_at_ = end;  // read status back now
+    // Read status back now. Not for the fan: its result shows in the thermostat's next fan
+    // demand to the furnace, which can come a few seconds later, so keep the normal delay.
+    if (verify_since_us_.load() && verify_read_at_ && sent_cmd_ != CTL_FAN_MODE) verify_read_at_ = end;
   }
   void handle_data_ack(uint8_t mt, const uint8_t *p, uint8_t n, int64_t end) {
     if (!awaiting_ack_ || mt != awaiting_mt_) return;
@@ -1172,7 +1252,17 @@ inline bool set_cool_setpoint_f(float value) {
   }
   return node().set_cool_setpoint(uint8_t(std::lround(value)));
 }
+// Permanent setpoint + hold for the thermostat's current mode (heat or cool limits apply).
+inline bool set_permanent_hold_f(float value) {
+  if (!std::isfinite(value) || value < 0 || value > 255 || std::fabs(value - std::round(value)) > 0.01f) {
+    ESP_LOGW(TAG, "permanent hold rejected: expected a whole Fahrenheit degree");
+    return false;
+  }
+  return node().set_permanent_hold(uint8_t(std::lround(value)));
+}
 inline bool set_system_mode(uint8_t value) { return node().set_system_mode(value); }
+// CmdRef 08 with 00: cancel a hold, so the thermostat follows its schedule again.
+inline bool resume_schedule() { return node().resume_schedule(); }
 inline bool set_fan_mode(uint8_t value) { return node().set_fan_mode(value); }
 inline bool request_user_menus() { return node().request_user_menus(); }
 inline bool request_user_menu(uint8_t target_type, uint8_t main_menu, uint8_t sub_menu = 0) {
