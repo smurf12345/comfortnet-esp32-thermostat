@@ -352,7 +352,7 @@ sensor:
     unit_of_measurement: "°F"
     device_class: temperature
     state_class: measurement
-    accuracy_decimals: 1
+    accuracy_decimals: 4      # stat sends 1/16 degF steps (0.0625)
     update_interval: 30s
     lambda: |-
       float v = cn::monitor().stat_value(cn::monitor().stat_room_f, esp_timer_get_time(), true, 60000000);

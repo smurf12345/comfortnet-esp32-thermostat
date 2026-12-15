@@ -453,6 +453,45 @@ static void test_join_backoff() {
   printf("join backoff ok\n");
 }
 
+static void test_stale_request_hint() {
+  // Live symptom: DEFROST 2.0%, EMERGENCY HEAT 34.0% and AUX HEAT 36.5% all started at
+  // once on a gas furnace. Those are the thermostat's display-temperature high byte
+  // (0x04) and its 68/73 F setpoints read with the furnace layout: a thermostat status
+  // answer relayed to us after a furnace user-menu request had replaced the hint.
+  std::vector<uint8_t> st(33, 0);   // 2-byte status header + 31 thermostat MDI bytes
+  st[1] = 31;
+  st[2 + 7] = 0x30; st[2 + 8] = 0x04; st[2 + 9] = 68; st[2 + 10] = 73;
+  cn::Monitor m;
+  m.self_addr = 0x03; m.self_req_type = 0x02; m.self_req_mt = 0x41;  // furnace menu pending
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 5000000));
+  CHECK(!m.defrost && !m.emergency_heat && !m.aux_heat);
+  CHECK(m.indoor_type == "unknown" && std::isnan(m.indoor_cfm));
+  // The record's length still identifies it, so the thermostat values are kept.
+  CHECK(m.stat_heat_sp == 68 && m.stat_cool_sp == 73 && m.stat_room_f == 67.0f);
+
+  // A late config answer has no length to go by: it is not decoded as furnace config.
+  std::vector<uint8_t> cfg(13, 0);
+  cfg[1] = 0x0B; cfg[2 + 4] = 80; cfg[2 + 10] = 0x20;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20, cfg, 5100000));
+  CHECK(std::isnan(m.indoor_btu) && m.stat_temp_scale_id.load() == cn::TEMP_SCALE_UNKNOWN);
+  // ...but the answer to the request still pending uses the hint as before.
+  m.self_req_type = 0x01; m.self_req_mt = 0x01;
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x81, 0x20, cfg, 5200000));
+  CHECK(m.stat_temp_scale_id.load() == cn::TEMP_SCALE_FAHRENHEIT && std::isnan(m.indoor_btu));
+
+  // Plain sniffer: a thermostat-length record stamped with the furnace type is skipped,
+  std::vector<uint8_t> fs = st;
+  cn::Monitor s;
+  s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, fs, 6000000));
+  CHECK(!s.defrost && !s.emergency_heat && !s.aux_heat && s.indoor_type == "unknown");
+  // while a real furnace record still raises the flags it carries.
+  fs.assign(24, 0);
+  fs[1] = 22; fs[2 + 8] = 4; fs[2 + 9] = 68; fs[2 + 10] = 73;
+  s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, fs, 7000000));
+  CHECK(s.defrost && s.emergency_heat && s.aux_heat && s.indoor_type == "gas furnace");
+  printf("stale request hint ok\n");
+}
+
 static void test_monitor_hint() {
   // A status answer relayed to our own address is decoded as the node type we asked
   // about (thermostat), even if the coordinator stamps its own type (furnace) on it.
@@ -479,6 +518,9 @@ static void test_monitor_hint() {
   st[9] = 0x38;  // 0x0438 -> 67.5 F
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 7000000));
   CHECK(m.stat_room_f == 67.5f);
+  st[9] = 0x31;  // 0x0431 -> 67.0625 F: the full 1/16 degree is kept, not rounded
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 7500000));
+  CHECK(m.stat_room_f == 67.0625f);
   st[10] = 0x14;  // top nibble set: not a valid display temperature
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x02, 0x82, 0x20, st, 8000000));
   CHECK(std::isnan(m.stat_room_f));
@@ -486,8 +528,10 @@ static void test_monitor_hint() {
   CHECK(std::isnan(m.indoor_cfm) && m.indoor_type == "unknown");
   // Without the hint (plain sniffer) the same bytes from the furnace to the thermostat are furnace status.
   cn::Monitor s;
+  st[1] = 22;  // the furnace status record's own length
   s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, st, 5000000));
   CHECK(std::isnan(s.stat_room_f) && !std::isnan(s.indoor_cfm));
+  st[1] = 0x1F;
 
   std::vector<uint8_t> cfg(13, 0);  // short config MDI through thermostat scale byte
   cfg[0] = 0x00; cfg[1] = 0x0B; cfg[12] = 0x20;
@@ -784,6 +828,7 @@ int main() {
   test_requests();
   test_join_backoff();
   test_monitor_hint();
+  test_stale_request_hint();
   test_user_menu_decode();
   test_user_menu_fetch_expands_titles();
   test_humidification_status();

@@ -994,7 +994,7 @@ sensor:
     unit_of_measurement: "°F"
     device_class: temperature
     state_class: measurement
-    accuracy_decimals: 1
+    accuracy_decimals: 4      # stat sends 1/16 degF steps (0.0625)
     filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
@@ -1233,11 +1233,11 @@ text_sensor:
     filters: *only_changed_text
     update_interval: 5s
     lambda: return cn::monitor().stat_mode;
-  - platform: template
-    name: "Thermostat display scale"
-    filters: *only_changed_text
-    update_interval: 60s
-    lambda: return cn::monitor().stat_temp_scale;
+  # - platform: template
+  #   name: "Thermostat display scale"
+  #   filters: *only_changed_text
+  #   update_interval: 60s
+  #   lambda: return cn::monitor().stat_temp_scale;
   - platform: template
     name: "Blower fan mode"
     filters: *only_changed_text

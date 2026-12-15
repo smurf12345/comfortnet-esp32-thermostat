@@ -249,9 +249,23 @@ class Monitor {
   std::string wall = "--:--:--";
   bool log_all = true;
   // Set by the diagnostic bus node (components/comfortnet_diag) while it is
-  // joined: its own address and the node type its last request asked about.
-  // Both stay 0 in the receive-only sniffer.
-  volatile uint8_t self_addr = 0, self_req_type = 0;
+  // joined: its own address, the node type its last request asked about and
+  // that request's message type (0 = not given: any reply type matches).
+  // All stay 0 in the receive-only sniffer.
+  volatile uint8_t self_addr = 0, self_req_type = 0, self_req_mt = 0;
+
+  // Node type a status (0x82) record belongs to, from its DB ID length byte
+  // (CmdRef Tables 160-164); 0 when the length matches no known record.
+  static uint8_t status_type_for_length(uint8_t len) {
+    switch (len) {
+      case 31: return 0x01;  // thermostat
+      case 22: return 0x02;  // gas furnace
+      case 20: return 0x03;  // air handler
+      case 9: return 0x04;   // air conditioner
+      case 12: return 0x05;  // heat pump
+      default: return 0;
+    }
+  }
 
   const char *node_name(uint8_t addr) const {
     if (addr == 0xFF) return "coordinator";
@@ -413,7 +427,20 @@ class Monitor {
     if ((mt == 0x03 || mt == 0x83) && plen >= 4) describe_control(src, dst, mt, p, plen);
     // A reply addressed to our own bus node answers the node type that node asked
     // about, whatever source type the relaying coordinator stamps on the frame.
-    uint8_t nt = (self_addr && dst == self_addr && self_req_type) ? self_req_type : f.d[6];
+    // That hint only holds for a reply to the current request: a late answer to
+    // an earlier one (say a thermostat status arriving after a furnace user-menu
+    // request went out) must not be decoded as the newer target's type. A status
+    // record names its own type through its length, which beats any hint.
+    uint8_t nt = f.d[6];
+    if (self_addr && dst == self_addr) {
+      const uint8_t req_mt = self_req_mt;
+      const bool current = self_req_type && (req_mt == 0 || mt == uint8_t(req_mt | 0x80));
+      nt = current ? self_req_type : 0;
+      if (mt == 0x82 && plen >= 2) {
+        const uint8_t by_length = status_type_for_length(p[1]);
+        if (by_length) nt = by_length;
+      }
+    }
     if (mt == 0xC1) {
       std::vector<uint8_t> menu_payload(p, p + plen);
       if (dst != self_addr && src == 0xFF) {
@@ -851,6 +878,19 @@ class Monitor {
   //   d[21] dehumidify actual     (all demand/actual percentages are value/2)
   void decode_status(uint8_t nt, const uint8_t *p, uint8_t plen) {
     if (plen < 4 || p[0] != 0x00) return;
+    // A record whose length belongs to another node type is not this type's
+    // status: reading a thermostat record with the furnace layout turned its
+    // setpoints into "emergency heat" and "aux heat" demands.
+    const uint8_t by_length = status_type_for_length(p[1]);
+    if (by_length && by_length != nt) {
+      const uint16_t key = uint16_t(nt) << 8 | p[1];
+      if (key != status_mismatch_warned_) {
+        ESP_LOGW(TAG, "[%s] status record length %u belongs to node type %02X, not %02X: not decoded",
+                 wall.c_str(), unsigned(p[1]), by_length, nt);
+        status_mismatch_warned_ = key;
+      }
+      return;
+    }
     const uint8_t *d = p + 2;
     const uint8_t n = uint8_t(plen - 2);
     char line[220];
@@ -931,7 +971,7 @@ class Monitor {
       if (n >= 31) stat_fan_setting = d[30];
       stat_status_us = last_frame_us;
       snprintf(line, sizeof(line),
-               "THERMOSTAT STATUS: room %.1fF (display raw 0x%04X, %s) rh %.0f%% humidification target %u%% (%s) "
+               "THERMOSTAT STATUS: room %.4fF (display raw 0x%04X, %s) rh %.0f%% humidification target %u%% (%s) "
                "setpoints heat %.0f cool %.0f "
                "(working %u) op=%u fan-setting=%u | faults %02X/%02X",
                stat_room_f, unsigned(stat_display_temp_raw), stat_temp_scale.c_str(), stat_rh,
@@ -1076,6 +1116,7 @@ class Monitor {
   std::map<std::string, int64_t> flag_since_;
   std::string last_indoor_line_, last_hp_line_, last_stat_line_;
   bool defrost_hp_ = false, indoor_fault_logged_ = false, hp_fault_logged_ = false;
+  uint16_t status_mismatch_warned_ = 0;  // (node type << 8 | length) last warned about
   uint8_t dma_mdi_ = 0, dma_start_ = 0;  // last 0x1D request, for decoding 0x1E replies
   void track_change(uint8_t src, uint8_t dst, uint8_t nt, uint8_t mt, const uint8_t *p, uint8_t plen) {
     if (mt == 0xFD && plen == 0) return;

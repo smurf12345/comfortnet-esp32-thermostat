@@ -547,6 +547,7 @@ class Node {
 
   size_t outbox_size() const { return outbox_.size(); }
   uint8_t last_request_target() const { return req_target_; }
+  uint8_t last_request_mt() const { return req_mt_; }
   bool requests_paused(int64_t now) const { return paused_until_us_ > now; }
   bool join_paused(int64_t now) const { return join_paused_until_us_ > now; }
 
@@ -872,6 +873,7 @@ inline void node_task(void *) {
     // Lets the monitor decode replies addressed to us as the node type we asked about.
     cn::monitor().self_addr = nd.state == State::ADDRESSED ? nd.addr : 0;
     cn::monitor().self_req_type = nd.last_request_target();
+    cn::monitor().self_req_mt = nd.last_request_mt();
     Out o;
     size_t inflight = 0; uart_get_buffered_data_len(PORT, &inflight);
     const bool busy = inflight > 0 || (dec.pending() > 0 && now - dec.last_ts() < 20 * MS);
