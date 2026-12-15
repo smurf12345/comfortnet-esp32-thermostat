@@ -399,7 +399,9 @@ select:
           else if (x == "On") ctd::set_fan_mode(1);
           else if (x == "Occupied On (read-only)") ESP_LOGW("diag", "occupied-on fan setting is read-only");
   - platform: template
+    id: indoor_ht_trim
     name: "Indoor unit HT trim"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:tune-variant
     options:
       - "-15%"
@@ -413,16 +415,13 @@ select:
       - "9%"
       - "12%"
       - "15%"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_setup_ht_trim;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(indoor_ht_trim), cn::monitor().indoor_setup_ht_trim, cn::monitor().indoor_setup_ht_trim_options);
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
   - platform: template
+    id: indoor_ht_on
     name: "Indoor unit HT ON"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:timer-outline
     options:
       - "5"
@@ -431,16 +430,13 @@ select:
       - "20"
       - "25"
       - "30"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_setup_ht_on;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(indoor_ht_on), cn::monitor().indoor_setup_ht_on, cn::monitor().indoor_setup_ht_on_options);
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
   - platform: template
+    id: indoor_ht_off
     name: "Indoor unit HT OFF"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:timer-outline
     options:
       - "30"
@@ -449,32 +445,26 @@ select:
       - "120"
       - "150"
       - "180"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_setup_ht_off;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(indoor_ht_off), cn::monitor().indoor_setup_ht_off, cn::monitor().indoor_setup_ht_off_options);
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
   - platform: template
+    id: indoor_ht_adj
     name: "Indoor unit HT adjustment"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:thermometer-lines
     options:
       - "1"
       - "2"
       - "3"
       - "4"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_setup_ht_adj;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(indoor_ht_adj), cn::monitor().indoor_setup_ht_adj, cn::monitor().indoor_setup_ht_adj_options);
     set_action:
       - lambda: ESP_LOGW("diag", "indoor unit set-up menu values are read-only; no write was sent");
   - platform: template
+    id: nonct_cl_kbtu
     name: "Non-CT AC CL KBTU"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:air-conditioner
     options:
       - "18 kBTU"
@@ -484,16 +474,13 @@ select:
       - "42 kBTU"
       - "48 kBTU"
       - "60 kBTU"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_nonct_cl_kbtu;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value + " kBTU";
+    lambda: return ctd::menu_select(id(nonct_cl_kbtu), cn::monitor().indoor_nonct_cl_kbtu, cn::monitor().indoor_nonct_cl_kbtu_options, " kBTU");
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
   - platform: template
+    id: nonct_cl_trim
     name: "Non-CT AC CL trim"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:tune-variant
     options:
       - "-15%"
@@ -507,60 +494,46 @@ select:
       - "9%"
       - "12%"
       - "15%"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_nonct_cl_trim;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(nonct_cl_trim), cn::monitor().indoor_nonct_cl_trim, cn::monitor().indoor_nonct_cl_trim_options);
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
   - platform: template
+    id: nonct_cl_profile
     name: "Non-CT AC CL profile"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:format-list-bulleted
     options:
       - "A"
       - "B"
       - "C"
       - "D"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_nonct_cl_profile;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(nonct_cl_profile), cn::monitor().indoor_nonct_cl_profile, cn::monitor().indoor_nonct_cl_profile_options);
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
   - platform: template
+    id: nonct_cl_on
     name: "Non-CT AC CL ON"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:timer-outline
     options:
       - "5"
       - "10"
       - "20"
       - "30"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_nonct_cl_on;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(nonct_cl_on), cn::monitor().indoor_nonct_cl_on, cn::monitor().indoor_nonct_cl_on_options);
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
   - platform: template
+    id: nonct_cl_off
     name: "Non-CT AC CL OFF"
+    update_interval: 1s    # options and value come from the last menu reply
     icon: mdi:timer-outline
     options:
       - "30"
       - "60"
       - "90"
       - "120"
-    lambda: |-
-      const auto &value = cn::monitor().indoor_nonct_cl_off;
-      static std::string last;
-      if (value.empty() || value == last) return {};
-      last = value;
-      return value;
+    lambda: return ctd::menu_select(id(nonct_cl_off), cn::monitor().indoor_nonct_cl_off, cn::monitor().indoor_nonct_cl_off_options);
     set_action:
       - lambda: ESP_LOGW("diag", "Non-CT AC menu values are read-only; no write was sent");
 

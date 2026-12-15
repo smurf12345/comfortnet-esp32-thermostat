@@ -47,3 +47,5 @@ async def to_code(config):
     cg.add_build_flag(f"-DCTD_RX_GPIO={config[CONF_RX_PIN]}")
     cg.add_build_flag(f"-DCTD_NODE_TYPE={config[CONF_NODE_TYPE]}")
     cg.add_global(cg.RawStatement('#include "esphome/components/comfortnet_diag/comfortnet_diag.h"'))
+    # ctd::menu_select(): template Selects whose options come from user-menu replies.
+    cg.add_global(cg.RawStatement('#include "esphome/components/comfortnet_diag/menu_select.h"'))

@@ -63,8 +63,8 @@ entities.
 
 **Menu > ComfortNet User Menu > Indoor Unit > Set-Up** is furnace node type `02`, Main Menu `4`,
 Sub Menu `0`. **Fetch indoor unit set-up** requests that page read-only. Four template Select
-entities report the currently `[selected]` value; their Home Assistant `options` attribute contains
-the menu's possible values. The `HT TRM` choices explicitly include `%`. The capture does not state
+entities report the currently `[selected]` value, and their options are the choices listed in the
+menu reply itself (see *Menu-driven select options* below). The `HT TRM` choices explicitly include `%`. The capture does not state
 units for `HT ON`, `HT OFF`, or `HT ADJ`, so those values are kept unitless rather than guessed.
 Selecting an option in Home Assistant does not send a menu write.
 
@@ -76,9 +76,19 @@ airflow measurement.
 **Menu > ComfortNet User Menu > Indoor Unit > Non-CT Air Conditioner** is furnace node type `02`,
 Main Menu `6`, Sub Menu `0`. **Fetch Non-CT air conditioner menu** reads it on demand. Five read-only
 Select entities expose the selected `CL KBTU`, `CL TRM`, `CL PRFL`, `CL ON`, and `CL OFF` values;
-their options attribute lists the choices from the capture. `CL KBTU` is shown in kBTU and `CL TRM`
+their options are the choices from the menu reply. `CL KBTU` is shown in kBTU and `CL TRM`
 in percent. The capture does not identify units for `CL ON` or `CL OFF`, so those remain unitless.
 Selecting an option in Home Assistant does not send a menu write.
+
+**Menu-driven select options.** Each editable menu item arrives as its label, every choice, and an
+`E8` marker before the configured one. The node takes the Select's options from that list
+(`ctd::menu_select()` in `components/comfortnet_diag/menu_select.h`); the `options:` in the yaml are
+only the fallback used before any reply. Home Assistant reads a Select's options only when it
+connects, and ESPHome cannot push a changed list to a connected client, so a list that differs from
+what Home Assistant last saw is applied on the node at once and saved to flash, and reaches Home
+Assistant at its next reconnect (restart the node or reload the ESPHome integration). Saved lists
+are restored at boot, so after that they are present from startup. Until then Home Assistant shows
+a selected value outside its old list as unknown.
 
 For a human-readable inventory of the captured furnace and thermostat menus, decoded payload examples,
 and current interpretation caveats, see [USER_MENUS.md](USER_MENUS.md).
@@ -334,11 +344,11 @@ was switched OFF stays OFF.
 | button **Fetch indoor unit identification** | fetch furnace menu `02/3/0` on demand |
 | text sensors **Indoor unit menu model number / serial number / software version** | separate values parsed from furnace menu `02/3/0`; distinct from `0x8E` identity |
 | button **Fetch indoor unit set-up** | fetch furnace menu `02/4/0` on demand |
-| selects **Indoor unit HT trim / HT ON / HT OFF / HT adjustment** | selected values from furnace menu `02/4/0`; select options are exposed as Home Assistant options |
+| selects **Indoor unit HT trim / HT ON / HT OFF / HT adjustment** | selected values from furnace menu `02/4/0`; options come from the menu reply (saved in flash) |
 | button **Fetch indoor unit Status Menu** | fetch furnace menu `02/5/0` on demand |
 | text sensor **Indoor unit Status Menu mode**, sensor **Indoor unit Status Menu CFM** | `MODE` text and CFM from furnace menu `02/5/0` |
 | button **Fetch Non-CT air conditioner menu** | fetch furnace menu `02/6/0` on demand |
-| selects **Non-CT AC CL KBTU / CL trim / CL profile / CL ON / CL OFF** | selected values from furnace menu `02/6/0`; choices appear in the options attribute |
+| selects **Non-CT AC CL KBTU / CL trim / CL profile / CL ON / CL OFF** | selected values from furnace menu `02/6/0`; options come from the menu reply (saved in flash) |
 | text sensor **Bus node status** | `off (listening only)`, `answering discovery`, `joined as 03`, `join paused ...` |
 | binary sensor **Bus node joined** | has an address and is being polled |
 | sensors **Bus node address / last polled / polls answered / reply time (avg)** | health of our own node |

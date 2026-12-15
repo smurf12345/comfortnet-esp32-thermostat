@@ -1025,6 +1025,24 @@ static void test_user_menu_decode() {
   CHECK(setup.indoor_setup_ht_on == "20");
   CHECK(setup.indoor_setup_ht_off == "120");
   CHECK(setup.indoor_setup_ht_adj == "2");
+  // Options come from the reply in menu order; the fixture's repeated "0%" is kept once.
+  CHECK((setup.indoor_setup_ht_trim_options == std::vector<std::string>{"-15%", "0%", "3%"}));
+  CHECK((setup.indoor_setup_ht_on_options == std::vector<std::string>{"5", "10", "20", "25", "30"}));
+  CHECK((setup.indoor_setup_ht_off_options == std::vector<std::string>{"30", "60", "90", "120", "150", "180"}));
+  CHECK((setup.indoor_setup_ht_adj_options == std::vector<std::string>{"1", "2", "3", "4"}));
+
+  // An item without an E8 marker still yields its options, with no selected value;
+  // an item missing from the reply clears both.
+  {
+    cn::Monitor unmarked;
+    const std::vector<uint8_t> menu = {
+        0x01, 0x04, 0x00, 0x00, 0x00, 0xF0,
+        0xC2, 0xE5, 'H', 'T', ' ', 'O', 'N', 0xE0, '5', 0xE0, '1', '0', 0xC3};
+    unmarked.on_frame(mk(0xFF, 0x02, 0x02, 0x02, 0x1E, 0x00, 0x02, 0xC1, 0x20, menu, 14500000));
+    CHECK(unmarked.indoor_setup_ht_on.empty());
+    CHECK((unmarked.indoor_setup_ht_on_options == std::vector<std::string>{"5", "10"}));
+    CHECK(unmarked.indoor_setup_ht_off.empty() && unmarked.indoor_setup_ht_off_options.empty());
+  }
 
   cn::Monitor status;
   const std::vector<uint8_t> status_menu = {
@@ -1056,6 +1074,10 @@ static void test_user_menu_decode() {
   CHECK(nonct.indoor_nonct_cl_profile == "A");
   CHECK(nonct.indoor_nonct_cl_on == "5");
   CHECK(nonct.indoor_nonct_cl_off == "30");
+  CHECK((nonct.indoor_nonct_cl_kbtu_options == std::vector<std::string>{"18", "24", "30", "36", "42", "48", "60"}));
+  CHECK((nonct.indoor_nonct_cl_profile_options == std::vector<std::string>{"A", "B", "C", "D"}));
+  CHECK((nonct.indoor_nonct_cl_on_options == std::vector<std::string>{"5", "10", "20", "30"}));
+  CHECK((nonct.indoor_nonct_cl_off_options == std::vector<std::string>{"30", "60", "90", "120"}));
 
   // Live capture: indoor unit CONFIG menu (main 1, sub 0).
   const std::vector<uint8_t> config_live = {

@@ -1056,6 +1056,14 @@ inline uint32_t esp_rand() { return esp_random(); }
 
 inline void push_monitor(const uint8_t *d, size_t n, int64_t last_us) {
   Frame f; f.len = uint16_t(n); memcpy(f.d, d, n); f.last_us = last_us;
+  // Stamp the node's address and outstanding request now, on the bus task: by the
+  // time the main loop decodes this frame the node may have sent its next request,
+  // and a menu reply would then decode as node type 00 and fill no entities.
+  const Node &nd = node();
+  f.self_ctx = true;
+  f.self_addr = nd.state == State::ADDRESSED ? nd.addr : 0;
+  f.self_req_type = nd.last_request_target();
+  f.self_req_mt = nd.last_request_mt();
   if (xQueueSend(cn::queue(), &f, 0) != pdTRUE) cn::queue_overflow() = cn::queue_overflow() + 1;
 }
 

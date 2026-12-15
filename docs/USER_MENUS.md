@@ -175,8 +175,8 @@ the Main Menu title.
 
 This is the furnace **Menu > ComfortNet User Menu > Indoor Unit > Set-Up** page, target node type
 `02`, Main Menu `4`, Sub Menu `0`. The diagnostic-node **Fetch indoor unit set-up** button reads it
-on demand. Home Assistant Select entities show the selected value and expose the captured choices
-as their options. `HT TRM` is explicitly in percent; units for `HT ON`, `HT OFF`, and `HT ADJ` are
+on demand. Home Assistant Select entities show the selected value and take their options from the
+choices in the reply. `HT TRM` is explicitly in percent; units for `HT ON`, `HT OFF`, and `HT ADJ` are
 not identified by the menu capture.
 
 | Sub | Decoded content |
@@ -223,8 +223,8 @@ furnace `0x82` telemetry before treating them as authoritative sensors.
 
 This is the furnace **Menu > ComfortNet User Menu > Indoor Unit > Non-CT Air Conditioner** page,
 target node type `02`, Main Menu `6`, Sub Menu `0`. **Fetch Non-CT air conditioner menu** reads it
-on demand. The five selected values are separate read-only Select entities with the captured choices
-available in their options. `CL KBTU` is represented in kBTU and `CL TRM` in percent; units for
+on demand. The five selected values are separate read-only Select entities whose options are the
+choices in the reply. `CL KBTU` is represented in kBTU and `CL TRM` in percent; units for
 `CL ON` and `CL OFF` are not present in the capture and are left unspecified.
 
 | Sub | Decoded content |

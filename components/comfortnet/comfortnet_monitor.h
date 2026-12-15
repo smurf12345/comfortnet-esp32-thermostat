@@ -21,6 +21,7 @@
 //
 // NO TRANSMIT: the UART driver is installed with no TX pin, a zero-size TX
 // buffer, and nothing in this file ever calls uart_write_bytes().
+#include <algorithm>
 #include <cctype>
 #include <atomic>
 #include <cmath>
@@ -64,6 +65,11 @@ struct Frame {
   int64_t last_us = 0;  // time the last byte finished arriving
   uint16_t len = 0;
   uint8_t d[MAX_FRAME] = {};
+  // Set by the bus node when it queues the frame: its address and the request it
+  // had outstanding at that moment. The monitor decodes the frame later, when the
+  // node may already have moved on to its next request.
+  bool self_ctx = false;
+  uint8_t self_addr = 0, self_req_type = 0, self_req_mt = 0;
   int64_t start_us() const { return last_us - int64_t(len) * BYTE_US; }  // est. first start bit
 };
 
@@ -220,11 +226,17 @@ class Monitor {
   std::string indoor_ident;              // combined identification from 0x8E
   std::string indoor_model_number, indoor_serial_number;
   std::string indoor_menu_model_number, indoor_menu_serial_number, indoor_menu_software_version;
+  // Editable menu items: the [selected] value plus every choice the menu offered, in menu order.
   std::string indoor_setup_ht_trim, indoor_setup_ht_on, indoor_setup_ht_off, indoor_setup_ht_adj;
+  std::vector<std::string> indoor_setup_ht_trim_options, indoor_setup_ht_on_options;
+  std::vector<std::string> indoor_setup_ht_off_options, indoor_setup_ht_adj_options;
   std::string indoor_status_menu_mode;
   float indoor_status_menu_cfm = NAN;
   std::string indoor_nonct_cl_kbtu, indoor_nonct_cl_trim, indoor_nonct_cl_profile;
   std::string indoor_nonct_cl_on, indoor_nonct_cl_off;
+  std::vector<std::string> indoor_nonct_cl_kbtu_options, indoor_nonct_cl_trim_options;
+  std::vector<std::string> indoor_nonct_cl_profile_options, indoor_nonct_cl_on_options;
+  std::vector<std::string> indoor_nonct_cl_off_options;
   // Indoor unit CONFIG menu (main 1, sub 0): "HT STG MOD", "INPUT RATE 120 KBTU", "FAN HP 1".
   std::string indoor_config_ht_stages, indoor_config_fan_hp;
   float indoor_config_input_kbtu = NAN;
@@ -560,10 +572,12 @@ class Monitor {
     // request went out) must not be decoded as the newer target's type. A status
     // record names its own type through its length, which beats any hint.
     uint8_t nt = f.d[6];
-    if (self_addr && dst == self_addr) {
-      const uint8_t req_mt = self_req_mt;
-      const bool current = self_req_type && (req_mt == 0 || mt == uint8_t(req_mt | 0x80));
-      nt = current ? self_req_type : 0;
+    const uint8_t my_addr = f.self_ctx ? f.self_addr : self_addr;
+    if (my_addr && dst == my_addr) {
+      const uint8_t req_type = f.self_ctx ? f.self_req_type : self_req_type;
+      const uint8_t req_mt = f.self_ctx ? f.self_req_mt : self_req_mt;
+      const bool current = req_type && (req_mt == 0 || mt == uint8_t(req_mt | 0x80));
+      nt = current ? req_type : 0;
       if (mt == 0x82 && plen >= 2) {
         const uint8_t by_length = status_type_for_length(p[1]);
         if (by_length) nt = by_length;
@@ -571,11 +585,11 @@ class Monitor {
     }
     if (mt == 0xC1) {
       std::vector<uint8_t> menu_payload(p, p + plen);
-      if (dst != self_addr && src == 0xFF) {
+      if (dst != my_addr && src == 0xFF) {
         // Direct response: remember the exact CTUM payload's originating node type.
         user_menu_reply_types_[menu_payload] = f.d[6];
         nt = f.d[6];
-      } else if (dst == self_addr) {
+      } else if (my_addr && dst == my_addr) {
         // Coordinator relay: match the payload to the direct reply, not the
         // potentially newer menu target request that may already be queued.
         auto menu_it = user_menu_reply_types_.find(menu_payload);
@@ -766,6 +780,14 @@ class Monitor {
       return;
     }
     if (plen < 4) return;
+    // Only the demand family (60-69) has the refresh/demand layout below. Anything else,
+    // e.g. the CTK's 52 55 54 .. answer to a fan key (07) command, is shown raw.
+    if (p[0] < 0x60 || p[0] > 0x69) {
+      if (!repeat_line_(control_key_(src, dst, mt, p[0]), what, hx))
+        ESP_LOGI(TAG, "[%s] %s%s%s (not a known command layout)  [%s]", wall.c_str(), from_.c_str(),
+                 (mt & 0x80) ? "reply: " : "", what, hx);
+      return;
+    }
     char rf[16]; refresh_str(p[2], rf, sizeof(rf));
     const bool reply = mt & 0x80;
     char detail[96];
@@ -845,32 +867,60 @@ class Monitor {
     return {};
   }
 
-  static std::string user_menu_selected_value(const std::string &text, const char *label) {
-    const std::string concat_marker = std::string("[editable concat]") + label;
-    const std::string editable_marker = std::string("[editable]") + label;
+  // An editable item line, e.g. "[editable concat]HT TRM -15% -12% ... [selected]0% 3% ...":
+  // fills `options` with every choice after the label (menu order, duplicates dropped) and
+  // `selected` with the one the E8 tag marks. Both are left empty if the label is absent;
+  // `selected` is also empty when the line carries no [selected] marker.
+  static void user_menu_choice(const std::string &text, const char *label, std::string &selected,
+                               std::vector<std::string> &options) {
+    selected.clear();
+    options.clear();
+    static const char *const kMarkers[] = {"[editable concat]", "[editable]"};
     size_t begin = 0;
     while (begin <= text.size()) {
       size_t end = text.find('\n', begin);
       if (end == std::string::npos) end = text.size();
       size_t first = begin;
       while (first < end && text[first] == ' ') ++first;
-      const bool matches = text.compare(first, concat_marker.size(), concat_marker) == 0 ||
-                           text.compare(first, editable_marker.size(), editable_marker) == 0;
-      if (matches) {
-        const size_t selected = text.find("[selected]", first);
-        if (selected != std::string::npos && selected < end) {
-          size_t value = selected + sizeof("[selected]") - 1;
-          while (value < end && text[value] == ' ') ++value;
-          size_t last = value;
-          while (last < end && text[last] != ' ') ++last;
-          return text.substr(value, last - value);
+      size_t value = std::string::npos;
+      for (const char *m : kMarkers) {
+        const std::string marker = std::string(m) + label;
+        const size_t after = first + marker.size();
+        // The label must end at a separator so "CL ON" does not match "CL ONX".
+        if (text.compare(first, marker.size(), marker) == 0 &&
+            (after >= end || text[after] == ' ' || text[after] == '[')) {
+          value = after;
+          break;
         }
-        return {};
+      }
+      if (value != std::string::npos) {
+        bool mark_next = false;
+        size_t i = value;
+        while (i < end) {
+          if (text[i] == ' ') { ++i; continue; }
+          if (text[i] == '[') {  // a decoder tag such as "[selected]"
+            size_t close = text.find(']', i);
+            if (close == std::string::npos || close >= end) break;
+            if (text.compare(i, close + 1 - i, "[selected]") == 0) mark_next = true;
+            i = close + 1;
+            continue;
+          }
+          size_t j = i;
+          while (j < end && text[j] != ' ' && text[j] != '[') ++j;
+          std::string option = text.substr(i, j - i);
+          if (mark_next) {
+            selected = option;
+            mark_next = false;
+          }
+          if (std::find(options.begin(), options.end(), option) == options.end())
+            options.push_back(std::move(option));
+          i = j;
+        }
+        return;
       }
       if (end == text.size()) break;
       begin = end + 1;
     }
-    return {};
   }
 
   // "[auto]FAULT 1 B4  MOTOR TRIPS" lines -> "1: B4 MOTOR TRIPS; ...", or "none".
@@ -988,10 +1038,10 @@ class Monitor {
       }
     }
     if (nt == 0x02 && p[1] == 0x04 && p[2] == 0x00) {
-      indoor_setup_ht_trim = user_menu_selected_value(text, "HT TRM");
-      indoor_setup_ht_on = user_menu_selected_value(text, "HT ON");
-      indoor_setup_ht_off = user_menu_selected_value(text, "HT OFF");
-      indoor_setup_ht_adj = user_menu_selected_value(text, "HT ADJ");
+      user_menu_choice(text, "HT TRM", indoor_setup_ht_trim, indoor_setup_ht_trim_options);
+      user_menu_choice(text, "HT ON", indoor_setup_ht_on, indoor_setup_ht_on_options);
+      user_menu_choice(text, "HT OFF", indoor_setup_ht_off, indoor_setup_ht_off_options);
+      user_menu_choice(text, "HT ADJ", indoor_setup_ht_adj, indoor_setup_ht_adj_options);
     }
     if (nt == 0x02 && p[1] == 0x05 && p[2] == 0x00) {
       indoor_status_menu_mode = user_menu_field(text, "MODE");
@@ -1002,11 +1052,11 @@ class Monitor {
       }
     }
     if (nt == 0x02 && p[1] == 0x06 && p[2] == 0x00) {
-      indoor_nonct_cl_kbtu = user_menu_selected_value(text, "CL KBTU");
-      indoor_nonct_cl_trim = user_menu_selected_value(text, "CL TRM");
-      indoor_nonct_cl_profile = user_menu_selected_value(text, "CL PRFL");
-      indoor_nonct_cl_on = user_menu_selected_value(text, "CL ON");
-      indoor_nonct_cl_off = user_menu_selected_value(text, "CL OFF");
+      user_menu_choice(text, "CL KBTU", indoor_nonct_cl_kbtu, indoor_nonct_cl_kbtu_options);
+      user_menu_choice(text, "CL TRM", indoor_nonct_cl_trim, indoor_nonct_cl_trim_options);
+      user_menu_choice(text, "CL PRFL", indoor_nonct_cl_profile, indoor_nonct_cl_profile_options);
+      user_menu_choice(text, "CL ON", indoor_nonct_cl_on, indoor_nonct_cl_on_options);
+      user_menu_choice(text, "CL OFF", indoor_nonct_cl_off, indoor_nonct_cl_off_options);
     }
     char raw[768];
     to_hex(p, plen, raw, sizeof(raw));
