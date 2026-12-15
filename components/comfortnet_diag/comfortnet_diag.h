@@ -82,6 +82,10 @@ struct Req {
 };
 constexpr Req REQ_STAT_CONFIG = {0x01, STAT_TYPE, 0, 0};     // display scale
 constexpr Req REQ_STAT_STATUS = {0x02, STAT_TYPE, 0, 0};     // room temp + RH, setpoints, mode, fan, clock
+// Furnace's own MDIs (CmdRef §7.3.2 Table 153 / §7.4.2 Table 161). The thermostat on
+// this bus never asks for them, so the sniffer alone never sees them.
+constexpr Req REQ_FURNACE_CONFIG = {0x01, FURNACE_TYPE, 0, 0};  // heat/cool stages, kBTU, blower max CFM
+constexpr Req REQ_FURNACE_STATUS = {0x02, FURNACE_TYPE, 0, 0};  // fan mode, demands, CFM, faults
 constexpr Req REQ_MENU_CONFIG = {0x41, FURNACE_TYPE, 1, 0};  // input rate, heat stages, fan HP
 constexpr Req REQ_MENU_DIAG = {0x41, FURNACE_TYPE, 2, 0};    // fault list
 constexpr Req REQ_MENU_IDENT = {0x41, FURNACE_TYPE, 3, 0};   // model, serial, software version
@@ -91,13 +95,14 @@ constexpr Req REQ_MENU_NONCT = {0x41, FURNACE_TYPE, 6, 0};   // Non-CT AC settin
 
 // Once after joining (and whenever the poll switch is turned on): one read of
 // everything this node feeds, so every entity has a value. Fast-changing first.
-constexpr Req PRIME_REQUESTS[] = {REQ_STAT_CONFIG, REQ_STAT_STATUS, REQ_MENU_STATUS, REQ_MENU_DIAG,
-                                  REQ_MENU_IDENT, REQ_MENU_CONFIG, REQ_MENU_SETUP, REQ_MENU_NONCT};
+constexpr Req PRIME_REQUESTS[] = {REQ_STAT_CONFIG, REQ_STAT_STATUS, REQ_FURNACE_STATUS, REQ_MENU_STATUS,
+                                  REQ_FURNACE_CONFIG, REQ_MENU_DIAG, REQ_MENU_IDENT, REQ_MENU_CONFIG,
+                                  REQ_MENU_SETUP, REQ_MENU_NONCT};
 // Every "Bus node: poll interval": the values that change while the system runs.
-constexpr Req FAST_REQUESTS[] = {REQ_STAT_STATUS, REQ_MENU_STATUS};
+constexpr Req FAST_REQUESTS[] = {REQ_STAT_STATUS, REQ_FURNACE_STATUS, REQ_MENU_STATUS};
 // Every Config::slow_every_us: things that change rarely. Identification, set-up and
 // Non-CT AC values only change when someone edits them, so they are read at priming only.
-constexpr Req SLOW_REQUESTS[] = {REQ_STAT_CONFIG, REQ_MENU_DIAG, REQ_MENU_CONFIG};
+constexpr Req SLOW_REQUESTS[] = {REQ_STAT_CONFIG, REQ_FURNACE_CONFIG, REQ_MENU_DIAG, REQ_MENU_CONFIG};
 
 struct Config {
   int64_t reply_delay_us = 105 * MS;      // after the last byte of the frame we answer
@@ -695,9 +700,10 @@ class Node {
   // row, stop asking for a while instead of repeating it at full rate.
   void request_failed(int64_t now) {
     req_pending_ = false;
-    // A menu the unit may not have: move on. It neither counts towards a pause nor
+    // A menu the unit may not have, or a furnace MDI read this coordinator may not
+    // answer for a diagnostic device: move on. It neither counts towards a pause nor
     // clears the count of thermostat reads that went unanswered.
-    if (req_mt_ == 0x41) return;
+    if (req_mt_ == 0x41 || req_target_ != STAT_TYPE) return;
     if (++req_failures_ < cfg.max_request_failures) return;
     req_failures_ = 0; ++st.request_pauses;
     paused_until_us_ = now + cfg.backoff_us;

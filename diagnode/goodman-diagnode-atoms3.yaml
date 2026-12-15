@@ -597,6 +597,7 @@ button:
             ESP_LOGW("diag", "indoor unit config fetch not queued: join the bus node, or press again in a moment");
   - platform: template
     name: "Fetch indoor diagnostic faults"
+    entity_category: diagnostic  
     icon: mdi:history
     on_press:
       - lambda: |-
@@ -931,8 +932,9 @@ sensor:
   #     if (std::isnan(v)) return {};
   #     return v;
 
-  # Equipment facts (Tier 2): config appears when the furnace registers after a
-  # power cycle; motor data appears if the thermostat's diagnostic menu asks.
+  # Equipment facts (Tier 2): stages, BTU and max airflow come from the furnace
+  # config read (REQ_FURNACE_CONFIG) once the bus node has joined. No blower RPM
+  # entity: the ECM motor is not a bus node here and no furnace message carries RPM.
   - platform: template
     name: "Heat stages"
     accuracy_decimals: 0
@@ -971,17 +973,6 @@ sensor:
       float v = cn::monitor().indoor_max_cfm;
       if (std::isnan(v)) return {};
       return v;
-  - platform: template
-    name: "Blower motor speed"
-    unit_of_measurement: RPM
-    state_class: measurement
-    accuracy_decimals: 0
-    filters: *only_changed_numeric
-    update_interval: 15s
-    lambda: |-
-      float v = cn::monitor().motor_rpm;
-      if (std::isnan(v)) return {};
-      return v;
 
   # Via-thermostat values: filled by this node's status requests
   # ("Bus node: poll thermostat status" ON).
@@ -990,7 +981,7 @@ sensor:
     unit_of_measurement: "°F"
     device_class: temperature
     state_class: measurement
-    accuracy_decimals: 4      # stat sends 1/16 degF steps (0.0625)
+    accuracy_decimals: 0
     filters: *only_changed_numeric
     update_interval: 30s
     lambda: |-
@@ -1200,7 +1191,6 @@ text_sensor:
       return it->second;
   - platform: template
     name: "Indoor unit diagnostic faults"
-    entity_category: diagnostic  
     icon: mdi:history
     filters: *only_changed_text
     update_interval: 5s

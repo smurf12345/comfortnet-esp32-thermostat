@@ -210,16 +210,21 @@ everything it feeds once, one request at a time, so every entity gets a value:
 |---|---|---|
 | 1 | thermostat config (`01` / `81`) | display scale |
 | 2 | thermostat status (`02` / `82`) | room temperature + humidity, setpoints, system/fan mode, clock |
-| 3 | furnace menu `5` (Status Menu) | Status Menu mode, Status Menu CFM |
-| 4 | furnace menu `2` (DIAG) | Indoor unit diagnostic faults |
-| 5 | furnace menu `3` (identification) | menu model / serial number / software version |
-| 6 | furnace menu `1` (CONFIG) | input rate, heat stages, fan HP |
-| 7 | furnace menu `4` (set-up) | HT trim / ON / OFF / adjustment |
-| 8 | furnace menu `6` (Non-CT AC) | CL kBTU / trim / profile / ON / OFF |
+| 3 | furnace status (`02` / `82`, node type `02`) | blower fan mode, current CFM, heat/cool demand + actual, faults |
+| 4 | furnace menu `5` (Status Menu) | Status Menu mode, Status Menu CFM |
+| 5 | furnace config (`01` / `81`, node type `02`) | heat / cool stages, furnace BTU output, blower max airflow |
+| 6 | furnace menu `2` (DIAG) | Indoor unit diagnostic faults |
+| 7 | furnace menu `3` (identification) | menu model / serial number / software version |
+| 8 | furnace menu `1` (CONFIG) | input rate, heat stages, fan HP |
+| 9 | furnace menu `4` (set-up) | HT trim / ON / OFF / adjustment |
+| 10 | furnace menu `6` (Non-CT AC) | CL kBTU / trim / profile / ON / OFF |
 
 After that, every **Bus node: poll interval** it reads the values that change while the system runs:
-thermostat status and furnace Status Menu. Hourly it re-reads thermostat config and furnace menus
-`1` and `2`. Identification, set-up and Non-CT AC values only change when someone edits them, so
+thermostat status, furnace status and furnace Status Menu. Hourly it re-reads thermostat config,
+furnace config and furnace menus `1` and `2`. The thermostat on this bus never asks the furnace for
+its own config or status, so without these reads the sniffer never sees them. An unanswered
+furnace read is skipped, like a menu: it does not count towards the request pause. There is no blower
+RPM entity: the ECM motor is not a bus node here, and no furnace message carries RPM. Identification, set-up and Non-CT AC values only change when someone edits them, so
 they are read at priming only (press their **Fetch** button to refresh). The lists are
 `PRIME_REQUESTS`, `FAST_REQUESTS` and `SLOW_REQUESTS` in `components/comfortnet_diag/comfortnet_diag.h`.
 Example log:

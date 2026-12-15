@@ -379,17 +379,27 @@ static void menu_cycle(Bus &b, const Out &q, bool answered) {
   }
 }
 
-// The thermostat read q just went out: the coordinator ACKs it, then the answer
-// is overheard and/or relayed.
+// The config/status read q just went out: the coordinator ACKs it, then the answer
+// is overheard and/or relayed. q.d[4] is the node type it is routed to: 01 thermostat
+// or 02 the furnace (which is the coordinator and answers for itself).
 static void stat_cycle(Bus &b, const Out &q, uint8_t request_mt, bool relay, bool overheard) {
-  // FF <- 03, routed by node type to the thermostat: hdr 02 01 00, get message, no payload.
-  const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, 0x1E, request_mt, 0x20, 0x00};
+  const uint8_t t = q.d[4];
+  CHECK(t == 0x01 || t == 0x02);
+  // FF <- 03, routed by node type: hdr 02 <type> 00, get message, no payload.
+  const uint8_t want[10] = {0xFF, 0x03, 0x02, 0x02, t, 0x00, 0x1E, request_mt, 0x20, 0x00};
   CHECK(q.len == 12 && memcmp(q.d, want, 10) == 0);
   b.run(400);
-  b.coord_ack(0x03, 0x02, 0x01, 0x00, request_mt); b.run(300);
+  b.coord_ack(0x03, 0x02, t, 0x00, request_mt); b.run(300);
   CHECK(b.nd.outbox_size() == 0);
   std::vector<uint8_t> reply;
-  if (request_mt == 0x01) {
+  if (t == 0x02 && request_mt == 0x01) {   // CmdRef Table 153, DB ID 0 (9 bytes)
+    reply = {0x00, 0x09, 0x10, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x04, 0x4C};  // 2 heat stages, 60 kBTU, 1100 CFM
+  } else if (t == 0x02) {                  // CmdRef Table 161 (22 bytes)
+    reply.assign(24, 0);
+    reply[0] = 0x00; reply[1] = 22;
+    reply[2 + 4] = 0x02;                  // fan requested mode: heat
+    reply[2 + 13] = 0x26; reply[2 + 14] = 0x02;  // 550 CFM (LE)
+  } else if (request_mt == 0x01) {
     reply.assign(33, 0);   // 2-byte config header + 31 MDI bytes
     reply[0] = 0x00; reply[1] = 0x1F; reply[12] = 0x20;  // MDI d[10], Fahrenheit flag
   } else {
@@ -399,18 +409,24 @@ static void stat_cycle(Bus &b, const Out &q, uint8_t request_mt, bool relay, boo
     reply[14] = 0x13; reply[15] = 0x2D;  // 19:45; not a temperature field
   }
   const uint8_t reply_mt = uint8_t(request_mt | 0x80);
-  if (overheard) { b.rx(mk(0xFF, 0x01, 0x02, 0x02, 0x01, 0x00, 0x01, reply_mt, 0x20, reply, b.now)); b.run(600); }
+  if (overheard) { b.rx(mk(0xFF, 0x01, 0x02, 0x02, t, 0x00, t, reply_mt, 0x20, reply, b.now)); b.run(600); }
   if (relay) {
     const size_t acks = b.count(reply_mt, 0xA0);
-    b.rx(mk(0x03, 0xFF, 0x02, 0x02, 0x01, 0x00, 0x01, reply_mt, 0x20, reply, b.now)); b.run(300);
+    b.rx(mk(0x03, 0xFF, 0x02, 0x02, t, 0x00, t, reply_mt, 0x20, reply, b.now)); b.run(300);
     CHECK(b.count(reply_mt, 0xA0) == acks + 1);   // we ACK the relayed answer
   }
 }
 
 static void request_cycle(Bus &b, bool relay, bool overheard, uint8_t request_mt = 0x02, bool answer_menus = true) {
-  // Indoor-unit menu reads come between thermostat reads; answer them (or let them time out) on the way.
+  // Indoor-unit reads (menus, furnace config/status) come between thermostat reads;
+  // answer them (or let them time out) on the way.
   Out q = next_request(b);
-  while (q.d[7] == 0x41) { menu_cycle(b, q, answer_menus); q = next_request(b); }
+  while (q.d[7] == 0x41 || q.d[4] != 0x01) {
+    if (q.d[7] == 0x41) menu_cycle(b, q, answer_menus);
+    else if (answer_menus) stat_cycle(b, q, q.d[7], true, false);
+    else for (int k = 0; k < 8; ++k) { b.poll(0x03); b.run(3000); }   // > request timeout
+    q = next_request(b);
+  }
   stat_cycle(b, q, request_mt, relay, overheard);
 }
 
@@ -439,7 +455,8 @@ static void test_poll_lists() {
     if (!t_prime) t_prime = b.sent.back().at;
   }
   CHECK(b.nd.st.request_replies == sizeof(ctd::PRIME_REQUESTS) / sizeof(ctd::PRIME_REQUESTS[0]));
-  CHECK(b.nd.st.request_timeouts == 0 && b.nd.scheduled_requests() <= 2);
+  CHECK(b.nd.st.request_timeouts == 0 &&
+        b.nd.scheduled_requests() <= sizeof(ctd::FAST_REQUESTS) / sizeof(ctd::FAST_REQUESTS[0]));
   // Then FAST_REQUESTS once per poll interval. Reads are queued exactly 30 s apart
   // and go out on our next poll (every ~2.3 s here), so allow that much either way.
   int64_t prev_at = t_prime;
@@ -454,12 +471,13 @@ static void test_poll_lists() {
     prev_at = first_at;
   }
   // SLOW_REQUESTS join the fast ones once slow_every_us has passed.
-  bool saw_slow[3] = {};
-  for (int i = 0; i < 30; ++i) {
+  constexpr size_t N_SLOW = sizeof(ctd::SLOW_REQUESTS) / sizeof(ctd::SLOW_REQUESTS[0]);
+  bool saw_slow[N_SLOW] = {};
+  for (int i = 0; i < 40; ++i) {
     const Out q = answer_next(b);
-    for (size_t k = 0; k < 3; ++k) saw_slow[k] |= is_req(q, ctd::SLOW_REQUESTS[k]) && b.sent.back().at - t_prime >= 150000 * MS;
+    for (size_t k = 0; k < N_SLOW; ++k) saw_slow[k] |= is_req(q, ctd::SLOW_REQUESTS[k]) && b.sent.back().at - t_prime >= 150000 * MS;
   }
-  CHECK(saw_slow[0] && saw_slow[1] && saw_slow[2]);
+  for (bool seen : saw_slow) CHECK(seen);
   CHECK(b.nd.st.request_timeouts == 0 && b.nd.st.duplicate_requests == 0);
 
   // A manual fetch waits behind scheduled reads but is not lost.
@@ -566,7 +584,7 @@ static void test_requests() {
   CHECK(next_request(b).d[7] == 0x02);
   b.run(400); b.coord_ack(0x03, 0x02, 0x01, 0x00, 0x02, 0x15); b.run(300);
   CHECK(b.nd.st.request_naks == naks0 + 1);
-  CHECK(is_req(next_request(b), ctd::REQ_MENU_STATUS));   // moves on; the refused read is not retried
+  CHECK(is_req(next_request(b), ctd::REQ_FURNACE_STATUS));   // moves on; the refused read is not retried
 
   // Not polled for 30 s: gives the address up and waits for the next discovery.
   b.run(31000);
@@ -632,6 +650,27 @@ static void test_stale_request_hint() {
   s.on_frame(mk(0x01, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, fs, 7000000));
   CHECK(s.defrost && s.emergency_heat && s.aux_heat && s.indoor_type == "gas furnace");
   printf("stale request hint ok\n");
+}
+
+// The furnace's own config (0x81) and status (0x82), answering this node's
+// REQ_FURNACE_CONFIG / REQ_FURNACE_STATUS reads, fill the heat stages, BTU,
+// blower max airflow and fan mode entities. Layouts: CmdRef Tables 153 and 161.
+static void test_furnace_reads_decode() {
+  cn::Monitor m;
+  m.self_addr = 0x03; m.self_req_type = 0x02; m.self_req_mt = 0x01;
+  // fan speeds 15 / inducer 1, 2 heat / 0 cool stages, natural gas + serial, 60 kBTU, 1100 CFM
+  const std::vector<uint8_t> cfg = {0x00, 0x09, 0xF1, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x04, 0x4C};
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x81, 0x20, cfg, 1000000));
+  CHECK(m.indoor_heat_stages == 2 && m.indoor_cool_stages == 0);
+  CHECK(m.indoor_btu == 60000.0f && m.indoor_max_cfm == 1100.0f);
+  m.self_req_mt = 0x02;
+  std::vector<uint8_t> st(24, 0);
+  st[1] = 22;
+  st[2 + 4] = 0x02;                       // fan requested mode: heat
+  st[2 + 13] = 0x26; st[2 + 14] = 0x02;   // 550 CFM, little endian
+  m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x82, 0x20, st, 2000000));
+  CHECK(m.indoor_fan_mode == std::string("heat") && m.indoor_cfm == 550.0f && m.indoor_type == "gas furnace");
+  printf("furnace reads decode ok\n");
 }
 
 static void test_monitor_hint() {
@@ -1008,6 +1047,7 @@ int main() {
   test_thermostat_settings();
   test_requests();
   test_poll_lists();
+  test_furnace_reads_decode();
   test_inter_packet_gap();
   test_join_backoff();
   test_monitor_hint();

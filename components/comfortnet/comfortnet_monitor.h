@@ -1125,7 +1125,7 @@ class Monitor {
     indoor_heat_stages = d[1] >> 4; indoor_cool_stages = d[1] & 0x0F;
     indoor_btu = d[4] * 1000.0f;
     indoor_max_cfm = float((d[7] << 8) | d[8]);
-    static const char *const fuel[] = {"natural-gas", "propane", "oil", "fuel?"};
+    static const char *const fuel[] = {"propane", "natural-gas", "fuel?", "fuel?"};  // CmdRef Table 153
     ESP_LOGI(TAG, "[%s] %sFURNACE CONFIG: heat stages %u, cool stages %u (0xF=variable), %.0f BTU, "
              "blower max %.0f CFM, fuel=%s, fan speeds %u",
              wall.c_str(), from_.c_str(), unsigned(d[1] >> 4), unsigned(d[1] & 15), indoor_btu, indoor_max_cfm,
