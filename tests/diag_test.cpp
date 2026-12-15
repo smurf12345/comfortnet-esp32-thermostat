@@ -152,12 +152,13 @@ static void test_allow_list() {
   menu.d[11] = 0x00;
   menu.d[12] = 0x01;
   CHECK(!ctd::allowed_out(menu));
-  const auto setting = [](uint8_t dst, uint8_t src_type, uint8_t b3, uint8_t b4, uint8_t b5,
-                          uint8_t command, uint8_t reserved, uint8_t value, uint8_t length = 4) {
-    const uint8_t p[4] = {command, reserved, 0x00, value};
+  // Raw setting frame: any destination, header, node type and payload, re-checksummed.
+  const auto raw = [](uint8_t dst, uint8_t src_type, uint8_t b3, uint8_t b4, uint8_t b5,
+                      std::vector<uint8_t> p) {
     Out frame;
-    ctd::build(frame, dst, 3, 2, b3, b4, b5, 0x03, 0x20, p, length, "setting");
+    ctd::build(frame, dst, 3, 2, b3, b4, b5, 0x03, 0x20, p.data(), uint8_t(p.size()), "setting");
     frame.d[6] = src_type;
+    const size_t length = p.size();
     unsigned a = 0xAA, b = 0;
     for (size_t i = 0; i < 10u + length; ++i) { a = (a + frame.d[i]) % 255u; b = (b + a) % 255u; }
     const unsigned a1 = (255u - b) % 255u;
@@ -165,43 +166,43 @@ static void test_allow_list() {
     frame.d[10 + length] = uint8_t(x ? x : 255); frame.d[11 + length] = uint8_t(y ? y : 255);
     return frame;
   };
-  Out setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                            ctd::CTL_HEAT_SETPOINT, 0, 68);
-  CHECK(!ctd::allowed_out(setting_out));
-  CHECK(ctd::allowed_out(setting_out, true));
-  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                        ctd::CTL_COOL_SETPOINT, 0, 60);
-  CHECK(ctd::allowed_out(setting_out, true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                  ctd::CTL_COOL_SETPOINT, 0, 59), true));
-  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                        ctd::CTL_SYSTEM_MODE, 0, 3);
-  CHECK(ctd::allowed_out(setting_out, true));
-  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                        ctd::CTL_FAN_MODE, 0, 1);
-  CHECK(ctd::allowed_out(setting_out, true));
-  setting_out = setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                        ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 55);
-  CHECK(ctd::allowed_out(setting_out, true));
-  CHECK(ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 0), true));
-  CHECK(ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 100), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_HUMIDIFICATION_SETPOINT, 0, 101), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x5E, 0, 101), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, 0x64, 0, 60), true));
-  CHECK(!ctd::allowed_out(setting(0xFF, ctd::NODE_TYPE, 0, 0, 0, ctd::CTL_HEAT_SETPOINT, 0, 68), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 1, 0x01, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, 0x01, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 68), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_FAN_MODE, 0, 2), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_HEAT_SETPOINT, 0, 49), true));
-  CHECK(!ctd::allowed_out(setting(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0,
-                                 ctd::CTL_COOL_SETPOINT, 0, 91), true));
+  // The one accepted shape (CmdRef §6.4, Networking §6.3): to the coordinator, routed by
+  // node type to the thermostat, 3-byte payload. 64 F is 01 00 40.
+  const auto routed = [&](uint8_t command, uint8_t value) {
+    return raw(ctd::COORD, ctd::NODE_TYPE, 0x02, ctd::STAT_TYPE, 0x00, {command, 0x00, value});
+  };
+  Out built; ctd::build_setting(built, 3, 2, ctd::CTL_HEAT_SETPOINT, 64);
+  const uint8_t want[13] = {0xFF, 0x03, 0x02, 0x02, 0x01, 0x00, ctd::NODE_TYPE, 0x03, 0x20, 0x03, 0x01, 0x00, 0x40};
+  CHECK(built.len == 15 && memcmp(built.d, want, sizeof(want)) == 0 && cn::checksum_ok(built.d, built.len));
+  CHECK(!ctd::allowed_out(built));            // write gate OFF
+  CHECK(ctd::allowed_out(built, true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_HEAT_SETPOINT, ctd::HEAT_MIN_F), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_HEAT_SETPOINT, ctd::HEAT_MAX_F), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_HEAT_SETPOINT, ctd::HEAT_MIN_F - 1), true));  // 54: below installer min
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_HEAT_SETPOINT, 40), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_HEAT_SETPOINT, 0), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_COOL_SETPOINT, 60), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_COOL_SETPOINT, 59), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_COOL_SETPOINT, 91), true));
+  CHECK(ctd::allowed_out(routed(ctd::CTL_SYSTEM_MODE, 3), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_SYSTEM_MODE, 4), true));   // backup heat excluded
+  CHECK(ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 1), true));
+  CHECK(!ctd::allowed_out(routed(ctd::CTL_FAN_MODE, 2), true));
+  CHECK(!ctd::allowed_out(routed(0x5E, 55), true));                  // not a CmdRef command
+  CHECK(!ctd::allowed_out(routed(0x64, 60), true));                  // equipment demand
+  // The layout that set 40 F: an extra 00 before the value (4-byte payload).
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x02, 0x01, 0x00, {0x01, 0x00, 0x00, 64}), true));
+  // Sent straight to the thermostat (send method 0): subordinates may not do that.
+  CHECK(!ctd::allowed_out(raw(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, {0x01, 0x00, 64}), true));
+  CHECK(!ctd::allowed_out(raw(ctd::THERMOSTAT_ADDR, ctd::NODE_TYPE, 0, 0, 0, {0x01, 0x00, 0x00, 64}), true));
+  // Wrong routing: not by node type, not to the thermostat type, or a non-zero parameter 2.
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x00, 0x00, 0x00, {0x01, 0x00, 64}), true));
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x02, 0x02, 0x00, {0x01, 0x00, 64}), true));
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x01, 0x01, 0x00, {0x01, 0x00, 64}), true));
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x02, 0x01, 0x01, {0x01, 0x00, 64}), true));
+  // Wrong node type, or a non-zero command-code high byte.
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, 0x01, 0x02, 0x01, 0x00, {0x01, 0x00, 64}), true));
+  CHECK(!ctd::allowed_out(raw(ctd::COORD, ctd::NODE_TYPE, 0x02, 0x01, 0x00, {0x01, 0x01, 64}), true));
   // "Get" requests must be empty and go to the coordinator.
   const uint8_t q[1] = {0x00};
   Out o; ctd::build(o, 0xFF, 3, 2, 2, 1, 0, 0x02, 0x20, q, 1, "t"); CHECK(!ctd::allowed_out(o));
@@ -298,6 +299,17 @@ static void test_join_and_poll() {
   printf("join and poll ok\n");
 }
 
+static Out next_request(Bus &b);
+
+// A thermostat status (0x82) as the monitor sees it: heat/cool setpoints at MDI
+// bytes 9/10, system state at byte 2, fan mode at byte 30 (CmdRef Table 160).
+static std::vector<uint8_t> stat_status(uint8_t heat, uint8_t cool, uint8_t state, uint8_t fan) {
+  std::vector<uint8_t> p(33, 0);
+  p[1] = 31;
+  p[2 + 2] = state; p[2 + 9] = heat; p[2 + 10] = cool; p[2 + 30] = fan;
+  return p;
+}
+
 static void test_thermostat_settings() {
   Bus b;
   b.nd.enabled = true;
@@ -308,42 +320,94 @@ static void test_thermostat_settings() {
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_CELSIUS);
   CHECK(!b.nd.set_heat_setpoint(68));
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
+  CHECK(!b.nd.set_heat_setpoint(ctd::HEAT_MIN_F - 1));   // below the installer minimum
+  CHECK(!b.nd.set_heat_setpoint(40));
+  CHECK(!b.nd.set_system_mode(4));
 
-  const auto send_setting = [&](uint8_t command, uint8_t value) {
+  // Thermostat state as its status would report it; each setting updates it.
+  uint8_t heat = 68, cool = 75, state = 3, fan = 0;
+  // reply: what the coordinator relays back as 83 (echo, code only, AC 06), or nothing.
+  // applied: whether the thermostat really takes the value.
+  const auto send_setting = [&](uint8_t command, uint8_t value, std::vector<uint8_t> reply, bool applied) {
     CHECK(b.nd.outbox_size() == 0);
     bool queued = false;
     if (command == ctd::CTL_HEAT_SETPOINT) queued = b.nd.set_heat_setpoint(value);
     else if (command == ctd::CTL_COOL_SETPOINT) queued = b.nd.set_cool_setpoint(value);
     else if (command == ctd::CTL_SYSTEM_MODE) queued = b.nd.set_system_mode(value);
     else if (command == ctd::CTL_FAN_MODE) queued = b.nd.set_fan_mode(value);
-    else if (command == ctd::CTL_HUMIDIFICATION_SETPOINT) queued = b.nd.set_humidification_setpoint(value);
     CHECK(queued);
     b.poll(0x03); b.run(300);  // ACK the poll; setting waits in the node's response queue
     b.poll(0x03); b.run(300);  // coordinator polls again; the setting is sent
-    const Out &out = b.last();
-    const uint8_t expected[14] = {ctd::THERMOSTAT_ADDR, 0x03, 0x02, 0, 0, 0, ctd::NODE_TYPE,
-                                  0x03, 0x20, 0x04, command, 0, 0, value};
-    CHECK(out.len == 16 && memcmp(out.d, expected, sizeof(expected)) == 0);
-    CHECK(ctd::allowed_out(out, true) && b.nd.st.controls_sent > 0);
-    std::vector<uint8_t> reply = {command, 0, 0, value};
-    b.rx(mk(0x03, ctd::THERMOSTAT_ADDR, 0x02, 0, 0, 0, ctd::STAT_TYPE, 0x83, 0x20,
-            reply, b.now));
+    const Out out = b.last();
+    // To the coordinator, routed by node type 01, payload <cmd> 00 <value>.
+    const uint8_t expected[13] = {ctd::COORD, 0x03, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::NODE_TYPE,
+                                  0x03, 0x20, 0x03, command, 0x00, value};
+    CHECK(out.len == 15 && memcmp(out.d, expected, sizeof(expected)) == 0);
+    const uint32_t sent0 = b.nd.st.controls_sent;
+    CHECK(sent0 > 0);
+    b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x03); b.run(300);
+    CHECK(b.nd.outbox_size() == 0);
+    if (applied) {
+      if (command == ctd::CTL_HEAT_SETPOINT) heat = value;
+      else if (command == ctd::CTL_COOL_SETPOINT) cool = value;
+      else if (command == ctd::CTL_SYSTEM_MODE) state = value == 2 ? 4 : value;  // Auto shows as Auto-Heat
+      else fan = value;
+    }
+    // A second setting may be queued now, but must wait until this one is checked.
+    CHECK(b.nd.set_fan_mode(1));
+    const uint32_t replies0 = b.nd.st.control_replies;
+    if (!reply.empty()) {
+      b.rx(mk(0x03, ctd::COORD, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::STAT_TYPE, 0x83, 0x20, reply, b.now));
+      b.run(300);
+      CHECK(b.last().d[7] == 0x83 && b.last().d[8] == 0xA0);   // link ACK to the coordinator
+      CHECK(b.nd.st.control_replies == replies0 + 1);
+    } else {
+      b.run(10500);   // no 83 relayed: the status is read back 10 s after the coordinator's ACK
+    }
+    // Next poll: the node asks for the thermostat's status.
+    const Out q = next_request(b);
+    CHECK(q.d[7] == 0x02 && q.d[0] == ctd::COORD && q.d[3] == 0x02 && q.d[4] == ctd::STAT_TYPE);
+    CHECK(b.nd.check_setting_result() == 0);    // nothing to compare yet
+    CHECK(b.nd.st.controls_sent == sent0);      // the fan setting waited
+    b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x02); b.run(2000);
+    const std::vector<uint8_t> st = stat_status(heat, cool, state, fan);
+    cn::monitor().on_frame(mk(0xFF, ctd::THERMOSTAT_ADDR, 0x02, 0x02, 0x02, 0x00, ctd::STAT_TYPE, 0x82, 0x20,
+                              st, b.now));
+    b.rx(mk(0x03, ctd::COORD, 0x02, 0x02, ctd::STAT_TYPE, 0x00, ctd::STAT_TYPE, 0x82, 0x20, st, b.now));
     b.run(300);
-    CHECK(b.nd.st.control_replies > 0 && b.nd.outbox_size() == 0);
+    const int result = b.nd.check_setting_result();
+    CHECK(result == (applied ? 1 : -1));
+    CHECK(b.nd.check_setting_result() == 0);    // reported once
+    // The queued fan setting goes out at the next poll, then is dropped for the next case.
+    b.poll(0x03); b.run(300); b.poll(0x03); b.run(300);
+    CHECK(b.last().d[7] == 0x03 && b.last().d[10] == ctd::CTL_FAN_MODE && b.last().d[12] == 1);
+    b.run(400); b.coord_ack(0x03, 0x02, ctd::STAT_TYPE, 0x00, 0x03); b.run(300);
+    fan = 1;
+    b.nd.set_controls_enabled(false); b.nd.set_controls_enabled(true);
+    for (int i = 0; i < 31; ++i) { b.poll(0x03); b.run(2000); }   // its check times out (60 s)
+    CHECK(b.nd.outbox_size() == 0 && b.nd.state == State::ADDRESSED);
   };
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_UNKNOWN);
-  send_setting(ctd::CTL_HEAT_SETPOINT, 68);
+  send_setting(ctd::CTL_HEAT_SETPOINT, 64, {0x01, 0x00, 64}, true);          // echo
   cn::monitor().stat_temp_scale_id.store(cn::TEMP_SCALE_FAHRENHEIT);
-  send_setting(ctd::CTL_COOL_SETPOINT, 73);
-  send_setting(ctd::CTL_SYSTEM_MODE, 3);
-  send_setting(ctd::CTL_FAN_MODE, 1);
-  send_setting(ctd::CTL_HUMIDIFICATION_SETPOINT, 55);
-  send_setting(ctd::CTL_HUMIDIFICATION_SETPOINT, 0);
+  send_setting(ctd::CTL_COOL_SETPOINT, 73, {0x02, 0x00}, true);              // command code only
+  send_setting(ctd::CTL_SYSTEM_MODE, 2, {0xAC, 0x06}, true);                 // confirmation code
+  send_setting(ctd::CTL_FAN_MODE, 0, {}, true);                              // no 83 relayed
+  send_setting(ctd::CTL_HEAT_SETPOINT, 66, {0x01, 0x00, 66}, false);         // acked but not applied
+  CHECK(b.nd.st.controls_confirmed.load() == 4 && b.nd.st.controls_mismatched.load() == 1);
+  CHECK(b.nd.st.controls_unverified == 5);   // the five follow-up fan settings, never read back
+
+  // A frame from the thermostat itself, addressed to us, is ignored: only the
+  // coordinator talks to a subordinate.
+  const size_t n0 = b.sent.size();
+  b.rx(mk(0x03, ctd::THERMOSTAT_ADDR, 0x02, 0, 0, 0, ctd::STAT_TYPE, 0x83, 0x20, {0x01, 0x00, 64}, b.now));
+  b.run(300);
+  CHECK(b.sent.size() == n0);
 
   b.nd.set_controls_enabled(false);
   CHECK(!b.nd.set_fan_mode(0));
-  CHECK(!b.nd.set_humidification_setpoint(50));
   CHECK(b.nd.outbox_size() == 0);
+  CHECK(b.nd.st.drops == 0);
   printf("thermostat settings ok\n");
 }
 

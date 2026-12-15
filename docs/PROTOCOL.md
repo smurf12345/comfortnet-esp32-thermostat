@@ -106,36 +106,42 @@ interpretation to setting commands.
 
 ### Thermostat settings
 
-The upstream `kdschlosser/ClimateTalk` code defines these command IDs and the encoders for heat/cool
-setpoints, system switch, and fan-key selection in
-[commands.py](https://github.com/kdschlosser/ClimateTalk/blob/master/climatetalk/commands.py). Its
-`ThermostatMDI` sends setting packets to the thermostat address. The diagnostic node implements these four established commands and the experimental
-humidification target below, with a separate write-enable switch that is OFF by default:
+Command codes and payloads are from the ClimateTalk Command Reference §6.4–6.10 (Tables 20–30). The
+HVAC profile (§9.1.1, Table 6) requires a thermostat to accept these commands from a diagnostic or
+gateway device. The diagnostic node implements these four commands, with a separate write-enable switch
+that is OFF by default:
 
 | Payload command | Meaning | Data byte |
 |---|---|---|
 | `01 00` | Heat setpoint | Fahrenheit degree, whole number |
 | `02 00` | Cool setpoint | Fahrenheit degree, whole number |
 | `05 00` | System switch | Off `00`, Cool `01`, Auto `02`, Heat `03` |
-| `07 00` | Fan key selection | Auto `00`, On/manual `01` |
-| `5E 00` | Humidification target (experimental) | `0..100`; `0` means disabled |
+| `07 00` | Fan key selection | Auto `00`, On/manual `01` (optional 2nd data byte: % demand) |
 
-For these encoders, payload bytes 0–1 are the little-endian command ID, byte 2 is reserved (`00`),
-and byte 3 is the setting value. Example: a 68 °F heat setpoint is
-`01 00 00 44`. The current firmware addresses thermostat `01` directly; the request frame has send
-method/parameters `00 00 00`, message type `03`, and four payload bytes. Setpoint commands are
-accepted only while the configuration poll has confirmed Fahrenheit. UI limits are 50–90 °F for heat
-and 60–90 °F for cool. System mode excludes backup/emergency heat.
+The payload is **three bytes**: the command code (low byte first), then the data byte. Setpoints are
+plain whole °F, the same encoding as status MDI bytes 9/10. Example: 64 °F heat is `01 00 40`.
 
-Example request with the diagnostic node at address `03`:
-`01 03 02 00 00 00 1E 03 20 04 01 00 00 44` (checksum omitted).
+Subordinates may only send to the coordinator (Networking Spec §6.3). So the frame goes to `FF`
+with send method `02` (route by node type), send parameter `01` (thermostat) and parameter 2 `00`,
+the same routing as the get-status reads. The coordinator link-ACKs it, forwards it, and relays the
+thermostat's `83` reply. Per CmdRef §5.3, that reply is an echo of the payload, the command code
+alone, or `AC 06`. Afterwards, check the result with a get-status (CmdRef §6.4: "Verification … is
+done with a Get Status request").
 
-The upstream repository defines humidification setpoint command `5E`, but its
-`HumidificationSetPointModify` class has no value encoder. The diagnostic node's experimental
-control assumes the fourth payload byte is an integer target percentage and that `0` disables
-humidification, matching status MDI byte 4 (humidification setpoint, CmdRef Table 160). This encoding still needs confirmation on
-the equipment. It is included in the existing default-off write gate and is bounded to `0..100`.
-The separate `5A` configuration command remains blocked because the HUM bit positions are unconfirmed.
+Example with the diagnostic node at address `03`, 64 °F heat:
+`FF 03 02 02 01 00 1E 03 20 03 01 00 40` (checksum omitted).
+
+> **Earlier mistake (fixed 2026-12-15).** The first firmware copied the layout of
+> `kdschlosser/ClimateTalk` (`commands.py` pads an extra `00` before the value) and addressed
+> thermostat `01` directly with send method `0`: `01 03 02 00 00 00 1E 03 20 04 01 00 00 40`.
+> The thermostat read the `00` as the setpoint and showed **40 °F** for a 64 °F request, ignoring
+> its 55 °F installer minimum (probably clamping 0 to its built-in floor). The coordinator never
+> got a reply to its poll, and the frame was resent on the next polls, so the coordinator dropped
+> the node. The BCD theory tried at the time (commit 29d4dec, reverted) was a red herring.
+
+Limits: heat 55–90 °F (the thermostat's installer minimum is 55, and network writes bypass it), cool
+60–90 °F. System mode excludes backup/emergency heat. `5E` (humidification) is not a CmdRef command
+code and is not sent. The `5A` configuration command is not sent either.
 
 ### Equipment demands
 

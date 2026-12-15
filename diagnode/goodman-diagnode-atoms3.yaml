@@ -5,8 +5,8 @@
 # "Diagnostic Device" (ClimateTalk node type 0x1E) and asks the thermostat for
 # status plus its display-scale configuration. Humidity and setpoints decode;
 # room-temperature bytes are logged raw until their encoding is confirmed.
-# Thermostat setting commands are available behind a separate, default-OFF
-# write switch; humidification target control is experimental.
+# Thermostat setting commands (heat/cool setpoint, system mode, fan) are
+# available behind a separate, default-OFF write switch.
 #
 # UNLIKE THE SNIFFER, THIS FIRMWARE CAN TRANSMIT - but only when you turn it on:
 #   * "Bus node: join network" OFF (the default)  -> completely silent; it
@@ -16,9 +16,9 @@
 #   * "Bus node: poll thermostat status" ON -> additionally reads everything once
 #     after joining, then thermostat status + indoor Status Menu per interval.
 #   * "Thermostat: allow setting writes" ON -> allows only the documented
-#     thermostat settings, including an experimental humidification target. Keep this OFF unless
-#     you are deliberately testing a setting change. Equipment-demand commands
-#     and humidification configuration writes are not available.
+#     thermostat settings (CmdRef 01/02/05/07), routed through the furnace and
+#     checked against the thermostat's next status. Keep this OFF unless you are
+#     deliberately testing a setting change. Equipment-demand commands are not available.
 #
 # READ docs/DIAGNODE.md BEFORE TURNING THE SWITCHES ON - it has the staged
 # bring-up, what to look for in the log, and how to back out.
@@ -185,13 +185,10 @@ interval:
             if (status_us != last_synced_setpoint_status_us) {
               const float heat = monitor.stat_heat_sp;
               const float cool = monitor.stat_cool_sp;
-              if (std::isfinite(heat) && heat >= 50 && heat <= 90)
+              if (std::isfinite(heat) && heat >= ctd::HEAT_MIN_F && heat <= ctd::HEAT_MAX_F)
                 sync_number(id(heat_setpoint_write), heat);
-              if (std::isfinite(cool) && cool >= 60 && cool <= 90)
+              if (std::isfinite(cool) && cool >= ctd::COOL_MIN_F && cool <= ctd::COOL_MAX_F)
                 sync_number(id(cool_setpoint_write), cool);
-              const float humidification = monitor.stat_humidification_sp;
-              if (std::isfinite(humidification) && humidification >= 0 && humidification <= 100)
-                sync_number(id(humidification_setpoint_write), humidification);
               last_synced_setpoint_status_us = status_us;
             }
           }
@@ -281,7 +278,8 @@ number:
     icon: mdi:fire
     unit_of_measurement: "°F"
     mode: box
-    min_value: 50
+    # Must match ctd::HEAT_MIN_F / HEAT_MAX_F (the thermostat's installer minimum is 55).
+    min_value: 55
     max_value: 90
     step: 1
     optimistic: true
@@ -299,18 +297,6 @@ number:
     optimistic: true
     set_action:
       - lambda: ctd::set_cool_setpoint_f(x);
-  - platform: comfortnet_diag
-    id: humidification_setpoint_write
-    name: "Thermostat: humidification target"
-    icon: mdi:water-percent
-    unit_of_measurement: "%"
-    mode: box
-    min_value: 0
-    max_value: 100
-    step: 1
-    optimistic: true
-    set_action:
-      - lambda: ctd::set_humidification_setpoint_pct(x);
 
 select:
   # How much goes to the log, changeable from Home Assistant without reflashing:
@@ -659,6 +645,7 @@ sensor:
   # Our own bus node (all "unknown" while the join switch is OFF).
   - platform: template
     name: "Bus node address"
+    entity_category: diagnostic  
     icon: mdi:numeric
     accuracy_decimals: 0
     filters: &only_changed_numeric
@@ -667,6 +654,7 @@ sensor:
     lambda: return ctd::address();
   - platform: template
     name: "Bus node last polled"
+    entity_category: diagnostic  
     unit_of_measurement: s
     accuracy_decimals: 1
     # The coordinator polls our node every few seconds once joined.
@@ -681,6 +669,7 @@ sensor:
     lambda: return ctd::seconds_since_poll();
   - platform: template
     name: "Bus node polls answered"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -688,6 +677,7 @@ sensor:
     lambda: return ctd::polls_answered();
   - platform: template
     name: "Bus node reply time (avg)"
+    entity_category: diagnostic  
     unit_of_measurement: ms
     accuracy_decimals: 1
     filters: *only_changed_numeric
@@ -695,6 +685,7 @@ sensor:
     lambda: return ctd::reply_time_ms();
   - platform: template
     name: "Thermostat read requests answered"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -702,6 +693,7 @@ sensor:
     lambda: return ctd::requests_answered();
   - platform: template
     name: "Thermostat read requests failed"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -734,6 +726,7 @@ sensor:
     lambda: return cn::node_value(0x01, 2);
   - platform: template
     name: "Thermostat polls unanswered"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric
@@ -741,6 +734,7 @@ sensor:
     lambda: return cn::node_value(0x01, 3);
   - platform: template
     name: "Thermostat last heard"
+    entity_category: diagnostic  
     unit_of_measurement: s
     accuracy_decimals: 1
     # Poll bursts for addr 01 are up to ~9 s apart (same limit as "Thermostat answering polls").
@@ -756,6 +750,7 @@ sensor:
   # Address 02 can host different node types; its role comes from node-list 0x14.
   - platform: template
     name: "Address 02 polls unanswered"
+    entity_category: diagnostic  
     accuracy_decimals: 0
     state_class: total_increasing
     filters: *only_changed_numeric

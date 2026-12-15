@@ -26,7 +26,9 @@
 //
 // Optional thermostat settings are available only behind a separate, default-OFF
 // switch and a strict allow-list. The diagnostic node cannot send
-// equipment demands or arbitrary control payloads.
+// equipment demands or arbitrary control payloads. Settings are routed like reads:
+//   FF<-addr  hdr 02 01 00  msg 03  payload 01 00 <F>  (heat setpoint; 02 cool, 05 mode, 07 fan)
+// and are checked afterwards against a fresh thermostat status.
 //
 // Three independent switches, OFF until turned on:
 //   enabled           OFF = completely silent (identical to the sniffer)
@@ -67,7 +69,11 @@ constexpr uint8_t CTL_HEAT_SETPOINT = 0x01;
 constexpr uint8_t CTL_COOL_SETPOINT = 0x02;
 constexpr uint8_t CTL_SYSTEM_MODE = 0x05;
 constexpr uint8_t CTL_FAN_MODE = 0x07;
-constexpr uint8_t CTL_HUMIDIFICATION_SETPOINT = 0x5E;
+// Setpoint limits enforced here. The thermostat does not apply its installer
+// limits to network commands (a malformed write set 40 F under a 55 F installer
+// minimum), so these must not be looser than the installer settings.
+constexpr uint8_t HEAT_MIN_F = 55, HEAT_MAX_F = 90;
+constexpr uint8_t COOL_MIN_F = 60, COOL_MAX_F = 90;
 constexpr int64_t MS = 1000;
 
 constexpr uint8_t FURNACE_TYPE = 0x02;  // indoor unit (gas furnace); its user menus
@@ -115,6 +121,10 @@ struct Config {
   // The furnace coordinator is slow (~0.5 s turnarounds, 3-4 s idle gaps), and a routed
   // request needs our poll, the thermostat's poll and the relay back.
   int64_t request_timeout_us = 20000 * MS;
+  // A setting the coordinator ACKed: read status back when its 83 reply is relayed,
+  // or this long after the ACK if no reply comes. Give up checking after verify_timeout_us.
+  int64_t verify_read_after_us = 10000 * MS;
+  int64_t verify_timeout_us = 60000 * MS;
   int max_resends = 3;
   int max_request_failures = 3;           // unanswered requests in a row before pausing
   int max_join_failures = 8;              // discovery replies in a row that got no address
@@ -150,16 +160,26 @@ inline bool is_request(const Out &o) {
 
 // Outgoing allow-list. ACKs (class A0) are always allowed. Data frames are
 // limited to join/maintenance replies, empty routed reads, and narrowly
-// validated direct thermostat setting commands when the write gate is enabled.
+// validated thermostat setting commands when the write gate is enabled.
 inline bool thermostat_setting_value_allowed(uint8_t command, uint8_t value) {
   switch (command) {
-    case CTL_HEAT_SETPOINT: return value >= 50 && value <= 90;
-    case CTL_COOL_SETPOINT: return value >= 60 && value <= 90;
+    case CTL_HEAT_SETPOINT: return value >= HEAT_MIN_F && value <= HEAT_MAX_F;
+    case CTL_COOL_SETPOINT: return value >= COOL_MIN_F && value <= COOL_MAX_F;
     case CTL_SYSTEM_MODE: return value <= 3;  // Off, Cool, Auto, Heat; backup heat intentionally excluded
     case CTL_FAN_MODE: return value <= 1;     // Auto or manual/On
-    case CTL_HUMIDIFICATION_SETPOINT: return value <= 100;  // experimental; 0 means disabled
     default: return false;
   }
+}
+
+// Set Control Command (message 03) for the thermostat, routed through the
+// coordinator. Subordinates may only send to the coordinator (CT-485 Networking
+// §6.3), so it goes to FF with send method 2 (by node type), parameter 01
+// (thermostat), parameter 2 = 0. Payload (CmdRef §6.4-6.10): 2-byte command code
+// low byte first, then one data byte: 3 bytes in all, e.g. 01 00 40 = heat 64 F.
+inline uint16_t build_setting(Out &o, uint8_t src, uint8_t subnet, uint8_t command, uint8_t value) {
+  const uint8_t payload[3] = {command, 0x00, value};
+  return build(o, COORD, src, subnet, 0x02, STAT_TYPE, 0x00, 0x03, 0x20, payload, sizeof(payload),
+               "thermostat setting");
 }
 
 inline bool allowed_out(const Out &o, bool controls_enabled = false) {
@@ -178,11 +198,11 @@ inline bool allowed_out(const Out &o, bool controls_enabled = false) {
              o.d[10] == 0x01 && o.d[11] <= 0x0A && o.d[12] <= 0x0A &&
              o.d[13] == 0x00 && o.d[14] == 0x00 && o.d[15] == 0xF0;
     }
-    case 0x03: {  // direct thermostat setting command; payload is command LE, reserved, value
-      return controls_enabled && o.len == 16 && o.d[0] == THERMOSTAT_ADDR && o.d[1] != 0 &&
-             o.d[1] != THERMOSTAT_ADDR && o.d[2] != 0 && o.d[3] == 0 && o.d[4] == 0 && o.d[5] == 0 &&
-             o.d[6] == NODE_TYPE && o.d[9] == 4 && o.d[11] == 0 && o.d[12] == 0 &&
-             thermostat_setting_value_allowed(o.d[10], o.d[13]);
+    case 0x03: {  // thermostat setting, exactly as build_setting() makes it
+      return controls_enabled && o.len == 15 && o.d[0] == COORD && o.d[1] != 0 &&
+             o.d[1] != THERMOSTAT_ADDR && o.d[2] != 0 && o.d[3] == 0x02 && o.d[4] == STAT_TYPE &&
+             o.d[5] == 0 && o.d[6] == NODE_TYPE && o.d[9] == 3 && o.d[11] == 0 &&
+             thermostat_setting_value_allowed(o.d[10], o.d[12]);
     }
     default:
       return false;
@@ -198,6 +218,9 @@ struct Stats {
            request_replies = 0, request_timeouts = 0, request_naks = 0, request_unrelayed = 0, request_pauses = 0,
            late_tx = 0, join_pauses = 0, controls_sent = 0, control_replies = 0,
            duplicate_requests = 0;
+  // Settings checked against the next thermostat status (written by the main loop).
+  std::atomic<uint32_t> controls_confirmed{0}, controls_mismatched{0};
+  uint32_t controls_unverified = 0;
   cn::Latency reply;        // end of received frame -> start of our transmission
   int64_t last_poll_us = 0;
   int64_t last_reply_us = 0;  // last thermostat status answer (not a config read)
@@ -232,7 +255,34 @@ class Node {
   bool set_cool_setpoint(uint8_t value) { return queue_setting(CTL_COOL_SETPOINT, value); }
   bool set_system_mode(uint8_t value) { return queue_setting(CTL_SYSTEM_MODE, value); }
   bool set_fan_mode(uint8_t value) { return queue_setting(CTL_FAN_MODE, value); }
-  bool set_humidification_setpoint(uint8_t value) { return queue_setting(CTL_HUMIDIFICATION_SETPOINT, value); }
+  // Main loop (same thread as the monitor): compare the thermostat status that came
+  // in after our read-back request with the setting we sent. Logs the result once.
+  // Returns +1 confirmed, -1 mismatch, 0 nothing to report yet.
+  int check_setting_result() {
+    int64_t since = verify_since_us_.load();
+    const cn::Monitor &m = cn::monitor();
+    if (!since || !m.stat_status_us || m.stat_status_us <= verify_status_after_us_.load()) return 0;
+    if (!verify_since_us_.compare_exchange_strong(since, 0)) return 0;   // timed out meanwhile
+    const uint8_t cmd = verify_cmd_.load(), want = verify_value_.load();
+    float have = NAN;
+    bool ok = false;
+    switch (cmd) {
+      case CTL_HEAT_SETPOINT: have = m.stat_heat_sp; ok = have == want; break;
+      case CTL_COOL_SETPOINT: have = m.stat_cool_sp; ok = have == want; break;
+      // Status byte 2 (CmdRef Table 160) reports Auto as 2 (Auto-Cool) or 4 (Auto-Heat).
+      case CTL_SYSTEM_MODE: have = m.stat_system_mode; ok = have == want || (want == 2 && have == 4); break;
+      case CTL_FAN_MODE: have = m.stat_fan_setting; ok = have == want; break;
+      default: break;
+    }
+    if (ok) {
+      ++st.controls_confirmed;
+      ev('I', "thermostat setting %02X = %u confirmed by its status", cmd, want);
+      return 1;
+    }
+    ++st.controls_mismatched;
+    ev('W', "thermostat setting %02X: sent %u, but its status reports %.0f", cmd, want, have);
+    return -1;
+  }
   // Called from the main loop: hands the fetch to the bus task through an atomic
   // mailbox (the bus task owns the request queues). It is queued behind other
   // requests. False if not joined, invalid, or the previous one is not yet taken.
@@ -285,28 +335,7 @@ class Node {
         ++st.request_replies;
       }
     }
-    // The thermostat's 0x83 confirms a direct setting command addressed to this node.
-    if (state == State::ADDRESSED && src == THERMOSTAT_ADDR && dst == addr && sub == subnet &&
-        cls == 0x20 && mt == 0x83 && f.d[6] == STAT_TYPE) {
-      ++st.control_replies;
-      if (n >= 2 && awaiting_ack_ && awaiting_mt_ == 0x03 && !outbox_.empty() &&
-          outbox_.front().d[7] == 0x03 && p[0] == outbox_.front().d[10] && p[1] == outbox_.front().d[11]) {
-        awaiting_ack_ = false;
-        tries_ = 0;
-        ++st.responses_acked;
-        outbox_.pop_front();
-      }
-      schedule_ack(f.d[3], f.d[4], f.d[5], mt, end, "control reply ack");
-      return false;
-    }
-    // Some coordinators acknowledge a direct thermostat command from the thermostat
-    // rather than relaying the link ACK through the coordinator.
-    if (state == State::ADDRESSED && (src == COORD || src == THERMOSTAT_ADDR) &&
-        dst == addr && sub == subnet && cls == 0xA0 && awaiting_ack_ && mt == awaiting_mt_) {
-      handle_data_ack(mt, p, n, end);
-      return false;
-    }
-    if (src != COORD) return false;  // only the coordinator talks to us
+    if (src != COORD) return false;  // only the coordinator talks to us (Networking §6.3)
 
     // ---------------- broadcasts on subnet 0 (discovery, set address)
     if (dst == 0x00 && sub == 0x00) {
@@ -393,15 +422,8 @@ class Node {
           if (req_mt_ == 0x02) st.last_reply_us = end;
         }
         break;
-      case 0x83:  // coordinator-relayed thermostat setting reply
-        ++st.control_replies;
-        if (n >= 2 && awaiting_ack_ && awaiting_mt_ == 0x03 && !outbox_.empty() &&
-            outbox_.front().d[7] == 0x03 && p[0] == outbox_.front().d[10] && p[1] == outbox_.front().d[11]) {
-          awaiting_ack_ = false;
-          tries_ = 0;
-          ++st.responses_acked;
-          outbox_.pop_front();
-        }
+      case 0x83:  // the thermostat's reply to our setting, relayed by the coordinator
+        on_setting_reply(p, n, end);
         break;
       default: {
         ++st.unhandled;
@@ -493,7 +515,24 @@ class Node {
           next_slow_us_ = now + cfg.slow_every_us;
         }
       }
-      if (controls_enabled.load() && !req_pending_ && outbox_.empty())
+      // After the coordinator accepts a setting: read the thermostat's status back
+      // (even with the poll switch OFF) once the relayed 83 reply is in, or after
+      // verify_read_after_us without one. No other setting goes out until the main
+      // loop has compared that status (check_setting_result) or the check times out.
+      if (verify_read_at_ && now >= verify_read_at_ && !req_pending_ && outbox_.empty()) {
+        verify_read_at_ = 0;
+        verify_status_after_us_.store(now);
+        send_request(REQ_STAT_STATUS);
+      }
+      int64_t verify_since = verify_since_us_.load();
+      if (verify_since && now - verify_since > cfg.verify_timeout_us &&
+          verify_since_us_.compare_exchange_strong(verify_since, 0)) {
+        verify_read_at_ = 0;
+        ++st.controls_unverified;
+        ev('W', "thermostat setting %02X = %u: no thermostat status arrived to check it", verify_cmd_.load(),
+           verify_value_.load());
+      }
+      if (controls_enabled.load() && !req_pending_ && outbox_.empty() && !verify_since_us_.load())
         queue_pending_setting();
       // One request at a time. Scheduled reads go before a long manual menu scan.
       if (!req_pending_ && outbox_.empty()) {
@@ -571,6 +610,7 @@ class Node {
     state = State::UNADDRESSED; addr = 0; subnet = 0;
     control_joined_.store(false);
     control_pending_.store(0);
+    verify_since_us_.store(0); verify_read_at_ = 0;
     outbox_.clear(); awaiting_ack_ = false; tries_ = 0; req_pending_ = false; tx_pending_ = false;
     sched_.clear(); manual_.clear();
     slot_armed_ = false;
@@ -591,13 +631,17 @@ class Node {
     PENDING_MODE = 1u << 0,
     PENDING_HEAT = 1u << 1,
     PENDING_COOL = 1u << 2,
-    PENDING_FAN = 1u << 3,
-    PENDING_HUMIDIFICATION = 1u << 4
+    PENDING_FAN = 1u << 3
   };
   std::atomic<bool> control_joined_{false};
   std::atomic<uint8_t> control_pending_{0};
-  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0},
-      pending_humidification_{0};
+  std::atomic<uint8_t> pending_mode_{0}, pending_heat_{68}, pending_cool_{73}, pending_fan_{0};
+  // The setting in flight (bus task), and the one being checked (shared with the main loop).
+  uint8_t sent_cmd_ = 0, sent_value_ = 0;
+  int64_t verify_read_at_ = 0;                       // bus task: when to ask for status (0 = no)
+  std::atomic<int64_t> verify_since_us_{0};          // 0 = nothing to check
+  std::atomic<int64_t> verify_status_after_us_{0};   // a status newer than this is the answer
+  std::atomic<uint8_t> verify_cmd_{0}, verify_value_{0};
   std::deque<Out> outbox_;
   bool awaiting_ack_ = false; uint8_t awaiting_mt_ = 0; int tries_ = 0;
   bool tx_pending_ = false; int64_t tx_due_ = 0, tx_ref_us_ = 0; Out tx_;
@@ -759,7 +803,6 @@ class Node {
       case CTL_COOL_SETPOINT: bit = PENDING_COOL; slot = &pending_cool_; break;
       case CTL_SYSTEM_MODE: bit = PENDING_MODE; slot = &pending_mode_; break;
       case CTL_FAN_MODE: bit = PENDING_FAN; slot = &pending_fan_; break;
-      case CTL_HUMIDIFICATION_SETPOINT: bit = PENDING_HUMIDIFICATION; slot = &pending_humidification_; break;
       default: return false;
     }
     slot->store(value);
@@ -779,19 +822,36 @@ class Node {
       bit = PENDING_HEAT; command = CTL_HEAT_SETPOINT; value = pending_heat_.load();
     } else if (pending & PENDING_COOL) {
       bit = PENDING_COOL; command = CTL_COOL_SETPOINT; value = pending_cool_.load();
-    } else if (pending & PENDING_FAN) {
-      bit = PENDING_FAN; command = CTL_FAN_MODE; value = pending_fan_.load();
     } else {
-      bit = PENDING_HUMIDIFICATION; command = CTL_HUMIDIFICATION_SETPOINT; value = pending_humidification_.load();
+      bit = PENDING_FAN; command = CTL_FAN_MODE; value = pending_fan_.load();
     }
     const uint8_t remaining = uint8_t(pending & uint8_t(~bit));
     if (remaining) control_pending_.fetch_or(remaining);
-    const uint8_t payload[4] = {command, 0x00, 0x00, value};
     Out o;
-    build(o, THERMOSTAT_ADDR, addr, subnet, 0x00, 0x00, 0x00, 0x03, 0x20,
-          payload, sizeof(payload), "thermostat setting");
+    build_setting(o, addr, subnet, command, value);
     queue_reply(o);
-    ev('I', "queued thermostat setting %02X value %u", command, value);
+    sent_cmd_ = command; sent_value_ = value;
+    ev('I', "queued thermostat setting %02X value %u (via coordinator: payload %s)", command, value,
+       hex(o.d + 10, 3).c_str());
+  }
+  // The coordinator took our setting for routing: from now on, check its effect.
+  void start_verify(int64_t end) {
+    verify_cmd_.store(sent_cmd_); verify_value_.store(sent_value_);
+    verify_status_after_us_.store(INT64_MAX);   // set when the status read actually goes out
+    verify_read_at_ = end + cfg.verify_read_after_us;
+    verify_since_us_.store(end);
+  }
+  // 83 relayed from the thermostat. CmdRef §5.3: either an echo of our payload,
+  // the command code alone, or the confirmation code AC 06. Anything else is logged.
+  void on_setting_reply(const uint8_t *p, uint8_t n, int64_t end) {
+    ++st.control_replies;
+    const bool echo = n >= 2 && p[0] == sent_cmd_ && p[1] == 0x00;
+    const bool confirm = n == 2 && p[0] == 0xAC && p[1] == 0x06;
+    if (!echo && !confirm)
+      ev('W', "thermostat answered setting %02X with %s (not an echo or AC 06)", sent_cmd_, hex(p, n).c_str());
+    else if (echo && n >= 3 && p[2] != sent_value_)
+      ev('W', "thermostat echoed setting %02X with value %u, not %u", sent_cmd_, p[2], sent_value_);
+    if (verify_since_us_.load() && verify_read_at_) verify_read_at_ = end;  // read status back now
   }
   void handle_data_ack(uint8_t mt, const uint8_t *p, uint8_t n, int64_t end) {
     if (!awaiting_ack_ || mt != awaiting_mt_) return;
@@ -806,6 +866,7 @@ class Node {
       }
     } else {
       ++st.responses_acked;
+      if (mt == 0x03 && !outbox_.empty() && outbox_.front().d[7] == 0x03) start_verify(end);
     }
     if (!outbox_.empty()) outbox_.pop_front();
   }
@@ -1044,6 +1105,7 @@ inline void service(const std::string &wall, bool log_all) {
     else ESP_LOGD(TAG, "[%s] %s", wall.c_str(), m.text);
   }
   cn::service(wall, log_all);
+  node().check_setting_result();   // after the monitor has decoded any new status
 }
 
 inline bool joined() { return node().state == State::ADDRESSED; }
@@ -1074,7 +1136,7 @@ inline void summary() {
   ESP_LOGI(TAG,
            "NODE %s polls=%lu replies=%lu acks=%lu data_rx=%lu sent=%lu acked=%lu resends=%lu dropped=%lu "
            "joins=%lu join_pauses=%lu drops=%lu echoes=%lu busy=%lu blocked=%lu late=%lu unhandled=%lu naks=%lu | "
-           "controls sent=%lu replies=%lu | requests "
+           "controls sent=%lu replies=%lu confirmed=%lu mismatched=%lu unverified=%lu | requests "
            "answered=%lu/%lu timeouts=%lu refused=%lu unrelayed=%lu pauses=%lu | reply min=%lu avg=%lu max=%lu ms",
            status().c_str(), (unsigned long)s.polls, (unsigned long)s.poll_replies, (unsigned long)s.acks_sent,
            (unsigned long)s.data_rx, (unsigned long)s.responses_sent, (unsigned long)s.responses_acked,
@@ -1082,6 +1144,8 @@ inline void summary() {
            (unsigned long)s.drops, (unsigned long)s.echoes, (unsigned long)s.busy_skips, (unsigned long)s.blocked,
            (unsigned long)s.late_tx, (unsigned long)s.unhandled, (unsigned long)s.naks,
            (unsigned long)s.controls_sent, (unsigned long)s.control_replies,
+           (unsigned long)s.controls_confirmed.load(), (unsigned long)s.controls_mismatched.load(),
+           (unsigned long)s.controls_unverified,
            (unsigned long)s.request_replies, (unsigned long)s.requests_sent, (unsigned long)s.request_timeouts,
            (unsigned long)s.request_naks, (unsigned long)s.request_unrelayed, (unsigned long)s.request_pauses,
            (unsigned long)(s.reply.n ? s.reply.min_us / 1000 : 0), (unsigned long)(s.reply.avg_us() / 1000),
@@ -1093,25 +1157,20 @@ inline void set_enabled(bool on) { node().enabled.store(on); }
 inline void set_requests_enabled(bool on) { node().requests_enabled.store(on); }
 inline void set_controls_enabled(bool on) { node().set_controls_enabled(on); }
 inline bool set_heat_setpoint_f(float value) {
-  if (!std::isfinite(value) || value < 50 || value > 90 || std::fabs(value - std::round(value)) > 0.01f) {
-    ESP_LOGW(TAG, "heat setpoint rejected: expected a whole Fahrenheit degree from 50 to 90");
+  if (!std::isfinite(value) || value < HEAT_MIN_F || value > HEAT_MAX_F ||
+      std::fabs(value - std::round(value)) > 0.01f) {
+    ESP_LOGW(TAG, "heat setpoint rejected: expected a whole Fahrenheit degree from %u to %u", HEAT_MIN_F, HEAT_MAX_F);
     return false;
   }
   return node().set_heat_setpoint(uint8_t(std::lround(value)));
 }
 inline bool set_cool_setpoint_f(float value) {
-  if (!std::isfinite(value) || value < 60 || value > 90 || std::fabs(value - std::round(value)) > 0.01f) {
-    ESP_LOGW(TAG, "cool setpoint rejected: expected a whole Fahrenheit degree from 60 to 90");
+  if (!std::isfinite(value) || value < COOL_MIN_F || value > COOL_MAX_F ||
+      std::fabs(value - std::round(value)) > 0.01f) {
+    ESP_LOGW(TAG, "cool setpoint rejected: expected a whole Fahrenheit degree from %u to %u", COOL_MIN_F, COOL_MAX_F);
     return false;
   }
   return node().set_cool_setpoint(uint8_t(std::lround(value)));
-}
-inline bool set_humidification_setpoint_pct(float value) {
-  if (!std::isfinite(value) || value < 0 || value > 100 || std::fabs(value - std::round(value)) > 0.01f) {
-    ESP_LOGW(TAG, "humidification target rejected: expected a whole percentage from 0 to 100 (0 disables)");
-    return false;
-  }
-  return node().set_humidification_setpoint(uint8_t(std::lround(value)));
 }
 inline bool set_system_mode(uint8_t value) { return node().set_system_mode(value); }
 inline bool set_fan_mode(uint8_t value) { return node().set_fan_mode(value); }

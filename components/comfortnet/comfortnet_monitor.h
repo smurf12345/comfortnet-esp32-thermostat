@@ -708,20 +708,28 @@ class Monitor {
     char hx[64]; to_hex(p, plen < 16 ? plen : 16, hx, sizeof(hx));
     const bool setting = p[0] == 0x01 || p[0] == 0x02 || p[0] == 0x05 || p[0] == 0x07 || p[0] == 0x5E;
     if (setting) {
+      // CmdRef §6.4-6.10: command code (2 bytes, low first), then the data byte at p[2].
+      // A reply is an echo or the command code alone (§5.3.2.4; an AC 06 reply is not decoded here).
       char detail[96] = "payload incomplete";
-      if (plen >= 4) {
+      if (plen == 2 && (mt & 0x80)) {
+        snprintf(detail, sizeof(detail), "command code only (accepted)");
+      } else if (plen >= 3) {
+        const uint8_t v = p[2];
         if (p[0] == 0x01 || p[0] == 0x02) {
-          snprintf(detail, sizeof(detail), "value=%u", unsigned(p[3]));
+          snprintf(detail, sizeof(detail), "value=%u F", unsigned(v));
         } else if (p[0] == 0x5E) {
-          snprintf(detail, sizeof(detail), "target=%u%% (%s)", unsigned(p[3]),
-                   p[3] == 0 ? "disabled" : "enabled");
+          snprintf(detail, sizeof(detail), "data=%u (not a CmdRef command)", unsigned(v));
         } else if (p[0] == 0x05) {
-          static const char *const modes[] = {"off", "cool", "auto", "heat"};
+          static const char *const modes[] = {"off", "cool", "auto", "heat", "backup heat"};
           snprintf(detail, sizeof(detail), "mode=%s (%u)",
-                   p[3] < sizeof(modes) / sizeof(modes[0]) ? modes[p[3]] : "unsupported", unsigned(p[3]));
+                   v < sizeof(modes) / sizeof(modes[0]) ? modes[v] : "unsupported", unsigned(v));
         } else {
           snprintf(detail, sizeof(detail), "mode=%s (%u)",
-                   p[3] == 0 ? "auto" : p[3] == 1 ? "manual/on" : "unsupported", unsigned(p[3]));
+                   v == 0 ? "auto" : v == 1 ? "manual/on" : "unsupported", unsigned(v));
+        }
+        if (plen > 3 && p[0] != 0x07) {   // 07 may carry an optional % demand byte
+          const size_t used = strlen(detail);
+          snprintf(detail + used, sizeof(detail) - used, " +%u extra byte(s)", unsigned(plen - 3));
         }
       }
       if (repeat_line_(control_key_(src, dst, mt, p[0]), what, detail)) return;
