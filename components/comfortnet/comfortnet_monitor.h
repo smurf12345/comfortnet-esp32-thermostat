@@ -247,7 +247,7 @@ class Monitor {
   std::string stat_model_number, stat_serial_number;
   float indoor_heat_stages = NAN, indoor_cool_stages = NAN;  // config d[1] nibbles (0x0F = variable)
   float indoor_btu = NAN;                // config d[4] * 1000
-  float indoor_max_cfm = NAN;            // config d[7..8] (big endian)
+  float indoor_max_cfm = NAN;            // config d[7..8] (little endian, like every CFM field)
   std::string fault_history;             // 0x86 reply, null-separated ASCII entries
   float motor_rpm = NAN, motor_cfm = NAN;  // 0x1E DMA motor status reply
   // Thermostat status (0x82) and configuration (0x81), requested by the
@@ -1218,7 +1218,7 @@ class Monitor {
     if (uint8_t(plen - 2) < 9) return;
     indoor_heat_stages = d[1] >> 4; indoor_cool_stages = d[1] & 0x0F;
     indoor_btu = d[4] * 1000.0f;
-    indoor_max_cfm = float((d[7] << 8) | d[8]);
+    indoor_max_cfm = float(d[7] | (d[8] << 8));  // LE: air handler sends D0 07 = 2000
     static const char *const fuel[] = {"propane", "natural-gas", "fuel?", "fuel?"};  // CmdRef Table 153
     ESP_LOGI(TAG, "[%s] %sFURNACE CONFIG: heat stages %u, cool stages %u (0xF=variable), %.0f BTU, "
              "blower max %.0f CFM, fuel=%s, fan speeds %u",

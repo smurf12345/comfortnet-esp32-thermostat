@@ -546,7 +546,7 @@ static void stat_cycle(Bus &b, const Out &q, uint8_t request_mt, bool relay, boo
   CHECK(b.nd.outbox_size() == 0);
   std::vector<uint8_t> reply;
   if (t == 0x02 && request_mt == 0x01) {   // CmdRef Table 153, DB ID 0 (9 bytes)
-    reply = {0x00, 0x09, 0x10, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x04, 0x4C};  // 2 heat stages, 60 kBTU, 1100 CFM
+    reply = {0x00, 0x09, 0x10, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x4C, 0x04};  // 2 heat stages, 60 kBTU, 1100 CFM (0x044C LE)
   } else if (t == 0x02) {                  // CmdRef Table 161 (22 bytes)
     reply.assign(24, 0);
     reply[0] = 0x00; reply[1] = 22;
@@ -812,7 +812,7 @@ static void test_furnace_reads_decode() {
   cn::Monitor m;
   m.self_addr = 0x03; m.self_req_type = 0x02; m.self_req_mt = 0x01;
   // fan speeds 15 / inducer 1, 2 heat / 0 cool stages, natural gas + serial, 60 kBTU, 1100 CFM
-  const std::vector<uint8_t> cfg = {0x00, 0x09, 0xF1, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x04, 0x4C};
+  const std::vector<uint8_t> cfg = {0x00, 0x09, 0xF1, 0x20, 0x05, 0x00, 60, 0x00, 6, 0x4C, 0x04};  // 0x044C LE
   m.on_frame(mk(0x03, 0xFF, 0x02, 0x02, 0x02, 0x00, 0x02, 0x81, 0x20, cfg, 1000000));
   CHECK(m.indoor_heat_stages == 2 && m.indoor_cool_stages == 0);
   CHECK(m.indoor_btu == 60000.0f && m.indoor_max_cfm == 1100.0f);
